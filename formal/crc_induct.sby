@@ -1,0 +1,30 @@
+# SymbiYosys spec: Unbounded k-induction (mode prove) of black-box 1-step &
+# combinational invariants on src/cw_crc_lfsr.sv.
+# Run:
+#   sby -f formal/crc_induct.sby
+#   sby -f formal/crc_induct.sby prove
+#   sby -f formal/crc_induct.sby cover
+
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+prove: depth 4
+cover: mode cover
+cover: depth 6
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal -sv cw_pkg.sv
+read -formal -sv cw_crc_lfsr.sv
+read -formal -sv crc_induct_props.sv
+prep -top cw_crc_induct_formal
+
+[files]
+src/cw_pkg.sv
+src/cw_crc_lfsr.sv
+formal/crc_induct_props.sv
