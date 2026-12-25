@@ -10,6 +10,9 @@ src/config_merged.json
 test/sim_build
 test/__pycache__/
 test/results.xml
+test/fuzz/sim_build
+test/fuzz/__pycache__/
+test/fuzz/results.xml
 test/gate_level_netlist.v
 .venv/
 __pycache__/
