@@ -149,12 +149,25 @@ module tt_um_wayne_protocol_emulator (
   logic [3:0]  cfg_fe_in_pin_q    [NUM_SM];
   logic [3:0]  cfg_status_sel_q   [NUM_SM];
 
-  // Control pulses from CTRL opcode or GLB_CTRL write
-  assign soft_rst_pulse = (host_ctrl_wr && host_ctrl_flags[3]) ||
-                          (host_csr_wr && (host_csr_addr == 8'h00) && host_csr_wdata[3]);
-  assign step_pulse     = (host_ctrl_wr && host_ctrl_flags[2]) ||
-                          (host_csr_wr && (host_csr_addr == 8'h00) && host_csr_wdata[2]);
-  assign irq_clear_all  = (host_ctrl_wr && host_ctrl_flags[4]);
+  // Control pulses from CTRL opcode or GLB_CTRL write (registered to break
+  // u_host_spi -> u_sm_barrel / FIFO / FE / pin-matrix critical paths)
+  wire soft_rst_d      = (host_ctrl_wr && host_ctrl_flags[3]) ||
+                         (host_csr_wr && (host_csr_addr == 8'h00) && host_csr_wdata[3]);
+  wire step_pulse_d    = (host_ctrl_wr && host_ctrl_flags[2]) ||
+                         (host_csr_wr && (host_csr_addr == 8'h00) && host_csr_wdata[2]);
+  wire irq_clear_all_d = (host_ctrl_wr && host_ctrl_flags[4]);
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      soft_rst_pulse <= 1'b0;
+      step_pulse     <= 1'b0;
+      irq_clear_all  <= 1'b0;
+    end else begin
+      soft_rst_pulse <= soft_rst_d;
+      step_pulse     <= step_pulse_d;
+      irq_clear_all  <= irq_clear_all_d;
+    end
+  end
 
   // Synchronize external emul_en input
   logic [1:0] emul_en_sync_q;
