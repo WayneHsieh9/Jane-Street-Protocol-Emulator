@@ -4,10 +4,6 @@
 // SPDX-License-Identifier: Apache-2.0
 `default_nettype none
 
-/* verilator lint_off IMPORTSTAR */
-import cw_pkg::*;
-/* verilator lint_on IMPORTSTAR */
-
 module cw_front_end (
   input  wire        clk,
   input  wire        rst_n,
@@ -68,7 +64,7 @@ module cw_front_end (
     // Clamp minimum period to 1.0 clk cycle (0x0010)
     bit_period  = (fe_period_q8_4 < 16'h0010) ? 16'h0010 : fe_period_q8_4;
     half_period = {1'b0, bit_period[15:1]};
-    if (codec_mode == CODEC_MANCH) begin
+    if (codec_mode == cw_pkg::CODEC_MANCH) begin
       tx_step_period = (half_period < 16'h0010) ? 16'h0010 : half_period;
     end else begin
       tx_step_period = bit_period;
@@ -148,9 +144,9 @@ module cw_front_end (
   );
     begin
       case (mode)
-        CODEC_NRZI:  codec_tx_next_line = b ? nrzi_prev : ~nrzi_prev;
-        CODEC_MANCH: codec_tx_next_line = ~b; // IEEE 802.3 first half: 0=H->L, 1=L->H
-        default:     codec_tx_next_line = b;  // CODEC_RAW
+        cw_pkg::CODEC_NRZI:  codec_tx_next_line = b ? nrzi_prev : ~nrzi_prev;
+        cw_pkg::CODEC_MANCH: codec_tx_next_line = ~b; // IEEE 802.3 first half: 0=H->L, 1=L->H
+        default:             codec_tx_next_line = b;  // CODEC_RAW
       endcase
     end
   endfunction
@@ -193,11 +189,11 @@ module cw_front_end (
             tx_stuff_cnt     <= 3'd0;
             tx_cur_bit       <= ~stuff_pol;
             tx_out_reg       <= codec_tx_next_line(codec_mode, ~stuff_pol, tx_nrzi_state);
-            if (codec_mode == CODEC_NRZI) begin
+            if (codec_mode == cw_pkg::CODEC_NRZI) begin
               tx_nrzi_state <= codec_tx_next_line(codec_mode, ~stuff_pol, tx_nrzi_state);
             end
             tx_acc   <= tx_step_period - 16'h0010;
-            tx_state <= (codec_mode == CODEC_MANCH) ? TX_MANCH_H0 : TX_BIT;
+            tx_state <= (codec_mode == cw_pkg::CODEC_MANCH) ? TX_MANCH_H0 : TX_BIT;
           end else if (tx_eop || tx_eop_req) begin
             tx_eop_req    <= 1'b0;
             tx_se0_active <= 1'b1;
@@ -219,11 +215,11 @@ module cw_front_end (
 
             tx_cur_bit <= tx_bit;
             tx_out_reg <= codec_tx_next_line(codec_mode, tx_bit, tx_nrzi_state);
-            if (codec_mode == CODEC_NRZI) begin
+            if (codec_mode == cw_pkg::CODEC_NRZI) begin
               tx_nrzi_state <= codec_tx_next_line(codec_mode, tx_bit, tx_nrzi_state);
             end
             tx_acc   <= tx_step_period - 16'h0010;
-            tx_state <= (codec_mode == CODEC_MANCH) ? TX_MANCH_H0 : TX_BIT;
+            tx_state <= (codec_mode == cw_pkg::CODEC_MANCH) ? TX_MANCH_H0 : TX_BIT;
           end
         end
 
@@ -246,11 +242,11 @@ module cw_front_end (
               tx_stuff_cnt     <= 3'd0;
               tx_cur_bit       <= ~stuff_pol;
               tx_out_reg       <= codec_tx_next_line(codec_mode, ~stuff_pol, tx_nrzi_state);
-              if (codec_mode == CODEC_NRZI) begin
+              if (codec_mode == cw_pkg::CODEC_NRZI) begin
                 tx_nrzi_state <= codec_tx_next_line(codec_mode, ~stuff_pol, tx_nrzi_state);
               end
               tx_acc   <= tx_acc_reload;
-              tx_state <= (codec_mode == CODEC_MANCH) ? TX_MANCH_H0 : TX_BIT;
+              tx_state <= (codec_mode == cw_pkg::CODEC_MANCH) ? TX_MANCH_H0 : TX_BIT;
             end else if (tx_eop || tx_eop_req) begin
               tx_eop_req    <= 1'b0;
               tx_se0_active <= 1'b1;
@@ -271,11 +267,11 @@ module cw_front_end (
 
               tx_cur_bit <= tx_bit;
               tx_out_reg <= codec_tx_next_line(codec_mode, tx_bit, tx_nrzi_state);
-              if (codec_mode == CODEC_NRZI) begin
+              if (codec_mode == cw_pkg::CODEC_NRZI) begin
                 tx_nrzi_state <= codec_tx_next_line(codec_mode, tx_bit, tx_nrzi_state);
               end
               tx_acc   <= tx_acc_reload;
-              tx_state <= (codec_mode == CODEC_MANCH) ? TX_MANCH_H0 : TX_BIT;
+              tx_state <= (codec_mode == cw_pkg::CODEC_MANCH) ? TX_MANCH_H0 : TX_BIT;
             end else begin
               tx_state <= TX_IDLE;
               tx_acc   <= 16'd0;
@@ -369,6 +365,7 @@ module cw_front_end (
   logic [16:0] rx_phase;
   logic        rx_active;
   logic        rx_sampled;
+  logic        rx_manch_first;
   logic        rx_nrzi_prev;
   logic [2:0]  rx_stuff_cnt;
   logic [2:0]  rx_bit_cnt;
@@ -409,7 +406,7 @@ module cw_front_end (
     rx_raw_bit_val = 1'b0;
 
     if (fe_rx_en && rx_primed && !se0_det) begin
-      if (codec_mode == CODEC_MANCH) begin
+      if (codec_mode == cw_pkg::CODEC_MANCH) begin
         if (edge_det) begin
           if (!rx_active) begin
             // Tentative start on first edge (matches idle=1 -> bit 0 directly)
@@ -425,7 +422,7 @@ module cw_front_end (
         // CODEC_RAW / CODEC_NRZI: sample at mid-bit center
         if (rx_active && !rx_sampled && (rx_phase >= half_period_17)) begin
           rx_raw_bit_ev  = 1'b1;
-          if (codec_mode == CODEC_NRZI) begin
+          if (codec_mode == cw_pkg::CODEC_NRZI) begin
             rx_raw_bit_val = (rx_bit_raw == rx_nrzi_prev) ? 1'b1 : 1'b0;
           end else begin
             rx_raw_bit_val = rx_bit_raw;
@@ -448,6 +445,7 @@ module cw_front_end (
       rx_phase      <= 17'd0;
       rx_active     <= 1'b0;
       rx_sampled    <= 1'b0;
+      rx_manch_first<= 1'b0;
       rx_nrzi_prev  <= 1'b1;
       rx_stuff_cnt  <= 3'd0;
       rx_bit_cnt    <= 3'd0;
@@ -477,12 +475,13 @@ module cw_front_end (
         dpll_unlock <= 1'b0;
       end
 
-      if (!fe_rx_en) begin
+      if (!fe_rx_en || clr_err) begin
         rx_primed    <= 1'b0;
         se0_seen     <= 1'b0;
         rx_phase     <= 17'd0;
         rx_active    <= 1'b0;
         rx_sampled   <= 1'b0;
+        rx_manch_first <= 1'b0;
         rx_nrzi_prev <= rx_bit_raw;
         rx_stuff_cnt <= 3'd0;
         rx_bit_cnt   <= 3'd0;
@@ -510,18 +509,28 @@ module cw_front_end (
           se0_seen     <= 1'b0;
           rx_eop       <= 1'b1;
           rx_nrzi_prev <= rx_bit_raw;
-        end else if (codec_mode == CODEC_MANCH) begin
+        end else if (codec_mode == cw_pkg::CODEC_MANCH) begin
           // ---------------------------------------------------------------
           // Manchester RX + Micro-DPLL (mid-bit transition lock)
           // ---------------------------------------------------------------
           if (!rx_active) begin
             if (edge_det) begin
-              rx_active   <= 1'b1;
-              rx_phase    <= 17'h00010;
-              rx_good_cnt <= 2'd0;
+              rx_active      <= 1'b1;
+              rx_manch_first <= 1'b1;
+              rx_phase       <= 17'h00010;
+              rx_good_cnt    <= 2'd0;
             end
+          end else if (edge_det && rx_manch_first && (rx_phase < manch_win_min)) begin
+            // IEEE 802.3 false-start recovery: previous edge was a 0.5T leading
+            // boundary of a '1' bit (idle H -> L -> H). Re-lock on this true
+            // mid-bit edge and overwrite the tentative first bit in rx_byte[7].
+            rx_manch_first <= 1'b0;
+            rx_phase       <= 17'h00010;
+            rx_byte[7]     <= rx_bit_raw;
+            rx_bit         <= rx_bit_raw;
           end else if (edge_det && (rx_phase >= manch_win_min) && (rx_phase <= manch_win_max)) begin
             // Valid mid-bit edge: apply DPLL phase correction and track lock
+            rx_manch_first <= 1'b0;
             if (rx_phase_nudged_manch < 18'sd0) begin
               rx_phase <= 17'd0;
             end else if (rx_phase_nudged_manch > $signed({1'b0, bit_period_17})) begin
@@ -542,8 +551,9 @@ module cw_front_end (
             end
           end else if (rx_phase_inc > manch_win_max) begin
             // Missed mid-bit edge -> drop active/lock so next edge re-locks cleanly
-            rx_active   <= 1'b0;
-            rx_phase    <= 17'd0;
+            rx_active      <= 1'b0;
+            rx_manch_first <= 1'b0;
+            rx_phase       <= 17'd0;
             rx_good_cnt <= 2'd0;
             if (dpll_lock) begin
               dpll_lock   <= 1'b0;

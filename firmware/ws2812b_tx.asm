@@ -18,7 +18,6 @@
 
 .wrap_target
     PULL BLOCK          side 0      ; wait for next GRB byte (line stays LOW)
-    OUT NULL, 8         side 0      ; align OSR[7:0] -> OSR[15:8] (MSB-first)
     SET X, 7            side 0      ; 8 bits per byte
 bitloop:
     OUT Y, 1            side 0 [3]  ; 4 ticks LOW (tail of previous bit)

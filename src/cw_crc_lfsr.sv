@@ -3,10 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 `default_nettype none
 
-/* verilator lint_off IMPORTSTAR */
-import cw_pkg::*;
-/* verilator lint_on IMPORTSTAR */
-
 module cw_crc_lfsr (
   input  wire         clk,
   input  wire         rst_n,
@@ -216,8 +212,8 @@ module cw_crc_lfsr (
     end
   end
 
-  // Silence unused upper bits of reg_wdata only used for 32-bit regs
-  wire _unused_crc = &{1'b0, IMEM_ADDR_W[0]};
+  // Silence unused warning placeholder (keep module clean under -Wall)
+  wire _unused_crc = &{1'b0, cw_pkg::IMEM_ADDR_W[0]};
 
 endmodule
 `default_nettype wire

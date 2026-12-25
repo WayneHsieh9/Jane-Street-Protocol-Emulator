@@ -784,7 +784,7 @@ class ChronoWireISS:
     def soft_reset(self) -> None:
         """Reset runtime state & FIFOs while preserving IMEM and CSR config."""
         for i in range(NUM_SM):
-            self.ctx[i] = SmCtx(pc=self.cfg[i].wrap_bot)
+            self.ctx[i] = SmCtx(pc=self.cfg[i].jmp_base)
             self.tx_fifo[i].clear()
             self.rx_fifo[i].clear()
             self.fe[i].reset()
@@ -1311,8 +1311,10 @@ class ChronoWireISS:
                     val = ctx.osr & mask
                     ctx.osr = (ctx.osr >> cnt) & 0xFFFF
                 else:
-                    val = (ctx.osr >> (16 - cnt)) & mask
-                    ctx.osr = (ctx.osr << cnt) & 0xFFFF
+                    # MSB-first relative to valid bits in OSR[osr_cnt-1:0] (matches cw_sm_core.sv)
+                    out_shift = (ctx.osr_cnt - cnt) if ctx.osr_cnt > cnt else 0
+                    val = (ctx.osr >> out_shift) & mask
+                    ctx.osr = 0 if out_shift == 0 else (ctx.osr & ((1 << out_shift) - 1))
                 ctx.osr_cnt = max(0, ctx.osr_cnt - cnt)
 
                 if dst == 0:  # PINS

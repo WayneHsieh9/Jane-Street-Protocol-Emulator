@@ -440,3 +440,382 @@ async def test_single_step_debug(dut):
         assert pc == expected_pc, f"Single-step expected PC={expected_pc}, got {pc}"
 
     dut._log.info("PASS: Single-step debug bypassed clkdiv and stepped PC 0->1->2->3->0!")
+
+
+@cocotb.test()
+async def test_uart_rx(dut):
+    """Assemble firmware/uart_rx.asm, drive 8N1 bytes via UartBFM into uio_in[0], read RX FIFO."""
+    host = await reset_and_init(dut)
+
+    prog = assemble((REPO_DIR / "firmware" / "uart_rx.asm").read_text())
+    await host.write_imem(0, prog.words)
+
+    clkdiv = 14
+    baud = CLK_HZ / ((clkdiv + 1) * 8)  # 500,000 baud
+
+    await host.load_sm_config(0, {
+        "clkdiv": clkdiv,
+        "in_base": 0,    # uio_in[0]
+        "in_right": 1,   # LSB-first
+        "out_right": 1,
+        "sideset_cnt": 0,
+        "wrap_bot": prog.wrap_bot,
+        "wrap_top": prog.wrap_top,
+        "jmp_base": 0,
+    })
+
+    dut.uio_in.value = 0x01  # UART idle HIGH
+    await ClockCycles(dut.clk, 4)
+
+    uart = UartBFM(tx_pin=(dut.uio_in, 0), baud=baud, clk_hz=CLK_HZ)
+    await host.ctrl(0x01)
+    await ClockCycles(dut.clk, 30)
+
+    expected = [0x55, 0xA3, 0x00, 0xFF]
+    await uart.send_bytes(expected)
+
+    got = await wait_rx_bytes(host, 0, len(expected), timeout_cycles=100000)
+    assert got == expected, f"UART RX mismatch: {[hex(x) for x in got]} != {[hex(x) for x in expected]}"
+    dut._log.info(f"PASS: UART RX @ {baud:.0f} baud received {[hex(x) for x in got]}!")
+
+
+@cocotb.test()
+async def test_ws2812b_tx(dut):
+    """Run firmware/ws2812b_tx.asm (1.25 us/bit @ 60 MHz) and verify exact HIGH/LOW pulse widths."""
+    host = await reset_and_init(dut)
+
+    prog = assemble((REPO_DIR / "firmware" / "ws2812b_tx.asm").read_text())
+    await host.write_imem(0, prog.words)
+
+    # clkdiv = 4 -> 12 MHz SM tick (5 clk cycles/tick)
+    # '0': 5 ticks H (25 clk), 10 ticks L (50 clk)
+    # '1': 10 ticks H (50 clk), 5 ticks L (25 clk)
+    await host.load_sm_config(0, {
+        "clkdiv": 4,
+        "set_base": 9,      # uo_out[1]
+        "sideset_base": 9,  # uo_out[1]
+        "set_cnt": 1,
+        "sideset_cnt": 1,
+        "out_right": 0,     # MSB-first (no OUT NULL,8 needed!)
+        "wrap_bot": prog.wrap_bot,
+        "wrap_top": prog.wrap_top,
+        "jmp_base": 0,
+    })
+
+    await host.ctrl(0x01)
+    await ClockCycles(dut.clk, 20)
+
+    test_byte = 0xA5  # 1010_0101 MSB-first
+    pulses_h = []
+    pulses_l = []
+
+    async def capture_pulses():
+        # Wait for first rising edge
+        while ((int(dut.uo_out.value) >> 1) & 1) == 0:
+            await ClockCycles(dut.clk, 1)
+        for bit_idx in range(8):
+            h = 0
+            while ((int(dut.uo_out.value) >> 1) & 1) == 1:
+                h += 1
+                await ClockCycles(dut.clk, 1)
+            pulses_h.append(h)
+            if bit_idx < 7:
+                l = 0
+                while ((int(dut.uo_out.value) >> 1) & 1) == 0:
+                    l += 1
+                    await ClockCycles(dut.clk, 1)
+                pulses_l.append(l)
+
+    cap_task = cocotb.start_soon(capture_pulses())
+    await host.push_tx(0, [test_byte])
+    await cap_task
+
+    exp_h = [50 if ((test_byte >> (7 - i)) & 1) else 25 for i in range(8)]
+    exp_l = [25 if ((test_byte >> (7 - i)) & 1) else 50 for i in range(7)]
+    assert pulses_h == exp_h, f"WS2812B HIGH widths mismatch: {pulses_h} != {exp_h}"
+    assert pulses_l == exp_l, f"WS2812B LOW widths mismatch: {pulses_l} != {exp_l}"
+    dut._log.info(f"PASS: WS2812B exact 60 MHz pulse widths for 0x{test_byte:02X}: H={pulses_h} L={pulses_l}!")
+
+
+@cocotb.test()
+async def test_usb_ls_fe_loopback(dut):
+    """Full-chip Low-Speed USB (1.5 Mbps, 40 cyc/bit): SM0 TX (NRZI+N=6 stuff+diff+SE0) -> SM1 RX (DPLL+destuff)."""
+    host = await reset_and_init(dut)
+
+    # SM0 TX: stream bytes LSB-first into Front-End (NRZI, N=6 stuff, diff D+/D- on uio[1:0])
+    # After final byte drains, emit SE0 EOP and halt cleanly in wait loop.
+    usb_tx_asm = """
+    .program usb_tx_loop
+    .sideset 0
+        CTRL FE_FLUSH
+        PULL BLOCK              ; byte 0: payload count N
+        OUT Y, 8
+    byte_loop:
+        JMP !Y do_eop
+        PULL BLOCK
+    bit_loop:
+        OUT FE_TX, 1
+        JMP !OSRE bit_loop
+        JMP Y-- byte_loop
+    do_eop:
+        WAIT 1 FE TX_RDY
+        CTRL FE_EOP
+        WAIT 1 FE TX_RDY
+    done:
+        JMP done
+    """
+    tx_prog = assemble(usb_tx_asm)
+    await host.write_imem(0, tx_prog.words)
+
+    # SM1 RX: receive 8-bit decoded/destuffed bytes from Front-End DPLL -> RX FIFO
+    usb_rx_asm = """
+    .program usb_rx_loop
+    .sideset 0
+    .org 32
+    .jmp_base 32
+    .wrap_target
+        WAIT 1 FE RX_BYTE
+        IN FE_RX, 8
+        PUSH BLOCK
+    .wrap
+    """
+    rx_prog = assemble(usb_rx_asm)
+    await host.write_imem(32, rx_prog.words)
+
+    # SM0: FE TX enabled, NRZI(1), diff_en=1, stuff_n=6, stuff_pol=1, period=0x0280 (40.0 cyc/bit)
+    await host.load_sm_config(0, {
+        "clkdiv": 0,
+        "out_right": 1,         # LSB-first (USB order)
+        "wrap_bot": tx_prog.wrap_bot,
+        "wrap_top": tx_prog.wrap_top,
+        "jmp_base": 0,
+        "codec_mode": 1,        # NRZI
+        "diff_en": 1,
+        "fe_tx_en": 1,
+        "fe_rx_en": 0,
+        "dpll_en": 0,
+        "stuff_n": 6,
+        "stuff_pol": 1,
+        "fe_period_q8_4": 0x0280,
+        "fe_out_pin": 0,        # D+=uio[0], D-=uio[1]
+        "fe_in_pin": 0,
+    })
+
+    # SM1: FE RX enabled, NRZI(1), diff_en=1, stuff_n=6, stuff_pol=1, DPLL enabled
+    await host.load_sm_config(1, {
+        "clkdiv": 0,
+        "in_right": 0,          # FE rx_byte is already assembled LSB-first in [7:0]!
+        "wrap_bot": rx_prog.wrap_bot,
+        "wrap_top": rx_prog.wrap_top,
+        "jmp_base": 32,
+        "codec_mode": 1,        # NRZI
+        "diff_en": 1,
+        "fe_tx_en": 0,
+        "fe_rx_en": 1,
+        "dpll_en": 1,
+        "stuff_n": 6,
+        "stuff_pol": 1,
+        "dpll_gain": 2,
+        "fe_period_q8_4": 0x0280,
+        "fe_out_pin": 2,        # unused
+        "fe_in_pin": 0,         # D+=uio[0], D-=uio[1]
+    })
+
+    # Shared CRC-16/USB check ("123456789" -> 0xB4C8)
+    await host.crc_write(CRC_REG_POLY, 0x8005)
+    await host.crc_write(CRC_REG_INIT, 0xFFFF)
+    await host.crc_write(CRC_REG_XOROUT, 0xFFFF)
+    await host.crc_write(CRC_REG_FAULT_MASK, 0)
+    await host.crc_write(CRC_REG_CFG, 16 | (1 << 6) | (1 << 7))
+    for b in b"123456789":
+        await host.crc_write(CRC_REG_DATA_IN, b)
+    crc16 = await host.crc_read(CRC_REG_RESULT)
+    assert crc16 == 0xB4C8, f"CRC-16/USB mismatch: 0x{crc16:04X}"
+
+    # External wire loopback task: mirror uio_out[1:0] -> uio_in[1:0], record SE0 & max run inside packet!
+    stop_wire = False
+    se0_cycles = 0
+    max_same_run = 0
+    cur_run = 0
+    prev_dp = 1
+    in_packet = False
+    seen_se0 = False
+    non_diff_err = 0
+
+    async def wire_loop():
+        nonlocal se0_cycles, max_same_run, cur_run, prev_dp, in_packet, seen_se0, non_diff_err
+        while not stop_wire:
+            out_v = int(dut.uio_out.value) & 0x03
+            dut.uio_in.value = out_v
+            dp = out_v & 1
+            dm = (out_v >> 1) & 1
+            if dp == 0 and dm == 0:
+                if in_packet:
+                    seen_se0 = True
+                se0_cycles += 1
+            else:
+                if dp == dm:
+                    non_diff_err += 1
+                if not in_packet and dp == 0:
+                    in_packet = True
+                    prev_dp = dp
+                    cur_run = 1
+                elif in_packet and not seen_se0:
+                    if dp == prev_dp:
+                        cur_run += 1
+                        if cur_run > max_same_run:
+                            max_same_run = cur_run
+                    else:
+                        cur_run = 1
+                        prev_dp = dp
+            await ClockCycles(dut.clk, 1)
+
+    # Initialize USB differential bus idle (D+=1, D-=0 on uio[1:0]) before enabling RX
+    dut.uio_in.value = 0x01
+    await host.ctrl(0x08)  # soft_rst -> SM0 PC=0, SM1 PC=32
+    wire_task = cocotb.start_soon(wire_loop())
+
+    # SYNC=0x80, DATA0 PID=0xC3, 0xFF (forces bit-stuffing after 6 ones!)
+    payload = [0x80, 0xC3, 0xFF]
+    await host.push_tx(0, [len(payload)] + payload)
+    await host.ctrl(0x03)  # run SM0 + SM1
+
+    got = await wait_rx_bytes(host, 1, len(payload), timeout_cycles=10000)
+    await ClockCycles(dut.clk, 400)  # let SE0 EOP complete
+    stop_wire = True
+    await wire_task
+
+    assert got == payload, f"USB LS loopback mismatch: {[hex(x) for x in got]} != {[hex(x) for x in payload]}"
+    assert non_diff_err == 0, f"USB differential violation: dp==dm==1 for {non_diff_err} cycles"
+    assert se0_cycles >= 60, f"Expected USB SE0 EOP (~80 cycles), saw {se0_cycles}"
+    assert max_same_run <= 300, f"Bit stuffing failed: max run {max_same_run} cycles"
+    dut._log.info(
+        f"PASS: USB LS (1.5 Mbps, NRZI+N=6 stuff+DPLL+CRC16) rx={[hex(x) for x in got]}, "
+        f"se0={se0_cycles} cyc, max_run={max_same_run} cyc!"
+    )
+
+
+@cocotb.test()
+async def test_eth_10baset_fe_loopback(dut):
+    """Full-chip 10BASE-T (10 Mbps, 6 cyc/bit = 3 cyc/half-bit): SM0 Manchester TX -> SM1 DPLL RX."""
+    host = await reset_and_init(dut)
+
+    eth_tx_asm = """
+    .program eth_tx_loop
+    .sideset 0
+        CTRL FE_FLUSH
+        PULL BLOCK              ; byte 0: count N
+        OUT Y, 8
+    byte_loop:
+        JMP !Y done
+        PULL BLOCK
+    bit_loop:
+        OUT FE_TX, 1
+        JMP !OSRE bit_loop
+        JMP Y-- byte_loop
+    done:
+        JMP done
+    """
+    tx_prog = assemble(eth_tx_asm)
+    await host.write_imem(0, tx_prog.words)
+
+    eth_rx_asm = """
+    .program eth_rx_loop
+    .sideset 0
+    .org 32
+    .jmp_base 32
+    .wrap_target
+        WAIT 1 FE RX_BYTE
+        IN FE_RX, 8
+        PUSH BLOCK
+    .wrap
+    """
+    rx_prog = assemble(eth_rx_asm)
+    await host.write_imem(32, rx_prog.words)
+
+    # SM0 TX: Manchester(2), diff_en=1, period=0x0060 (6.0 cyc/bit, 3 cyc/half-bit)
+    await host.load_sm_config(0, {
+        "clkdiv": 0,
+        "out_right": 1,
+        "wrap_bot": tx_prog.wrap_bot,
+        "wrap_top": tx_prog.wrap_top,
+        "jmp_base": 0,
+        "codec_mode": 2,        # MANCHESTER
+        "diff_en": 1,
+        "fe_tx_en": 1,
+        "fe_rx_en": 0,
+        "dpll_en": 0,
+        "stuff_n": 0,
+        "fe_period_q8_4": 0x0060,
+        "fe_out_pin": 2,        # TD+=uio[2], TD-=uio[3]
+        "fe_in_pin": 2,
+    })
+
+    # Set differential bus idle (TD+=1, TD-=0 on uio[3:2]) BEFORE enabling SM1 RX!
+    dut.uio_in.value = 0x04
+    await ClockCycles(dut.clk, 4)
+
+    # SM1 RX: Manchester(2), diff_en=1, DPLL enabled
+    await host.load_sm_config(1, {
+        "clkdiv": 0,
+        "in_right": 0,
+        "wrap_bot": rx_prog.wrap_bot,
+        "wrap_top": rx_prog.wrap_top,
+        "jmp_base": 32,
+        "codec_mode": 2,        # MANCHESTER
+        "diff_en": 1,
+        "fe_tx_en": 0,
+        "fe_rx_en": 1,
+        "dpll_en": 1,
+        "stuff_n": 0,
+        "dpll_gain": 2,
+        "fe_period_q8_4": 0x0060,
+        "fe_out_pin": 4,        # unused
+        "fe_in_pin": 2,         # TD+=uio[2], TD-=uio[3]
+    })
+
+    stop_wire = False
+    halfbit_runs = []
+    cur_run = 0
+    prev_td = -1
+
+    async def wire_loop():
+        nonlocal cur_run, prev_td
+        while not stop_wire:
+            out_v = int(dut.uio_out.value) & 0x0C
+            dut.uio_in.value = out_v
+            td_p = (out_v >> 2) & 1
+            if prev_td == -1:
+                prev_td = td_p
+                cur_run = 1
+            elif td_p == prev_td:
+                cur_run += 1
+            else:
+                if 1 <= cur_run <= 12:
+                    halfbit_runs.append(cur_run)
+                prev_td = td_p
+                cur_run = 1
+            await ClockCycles(dut.clk, 1)
+
+    # Initialize differential bus idle (TD+=1, TD-=0 on uio[3:2]) before enabling RX
+    dut.uio_in.value = 0x04
+    await host.ctrl(0x08)  # soft_rst -> SM0 PC=0, SM1 PC=32
+    wire_task = cocotb.start_soon(wire_loop())
+
+    # Ethernet Preamble (0x55) + SFD (0xD5) + 1 data byte (0xA3)
+    # Note: keep <= 3 bytes in TX FIFO (depth 4 minus length byte!)
+    frame = [0x55, 0xD5, 0xA3]
+    await host.push_tx(0, [len(frame)] + frame)
+    await host.ctrl(0x03)
+
+    got = await wait_rx_bytes(host, 1, len(frame), timeout_cycles=5000)
+    await ClockCycles(dut.clk, 60)
+    stop_wire = True
+    await wire_task
+
+    assert got == frame, f"10BASE-T loopback mismatch: {[hex(x) for x in got]} != {[hex(x) for x in frame]}"
+    assert all(r in (3, 6) for r in halfbit_runs), f"Unexpected Manchester run lengths: {halfbit_runs}"
+    dut._log.info(
+        f"PASS: 10BASE-T (10 Mbps, Manchester 3/6 cyc edges + DPLL) rx={[hex(x) for x in got]}, "
+        f"runs={set(halfbit_runs)}!"
+    )

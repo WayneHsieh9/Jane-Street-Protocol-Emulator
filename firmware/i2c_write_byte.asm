@@ -17,7 +17,6 @@
 
 .wrap_target
     PULL BLOCK              side 1      ; bus idle: SCL released HIGH, wait for byte
-    OUT NULL, 8             side 1      ; align OSR[7:0] -> OSR[15:8] (MSB-first)
     SET PINS, 1             side 1 [3]  ; ensure SDA released HIGH while SCL HIGH
     SET PINS, 0             side 1 [3]  ; START: pull SDA LOW while SCL HIGH
     SET X, 7                side 0 [3]  ; pull SCL LOW; prepare 8 data bits

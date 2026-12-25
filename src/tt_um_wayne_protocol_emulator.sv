@@ -618,7 +618,7 @@ module tt_um_wayne_protocol_emulator (
         fe_rx_bit_v[g]
       };
 
-      wire [7:0] sm_fe_rx_mux = {fe_rx_byte[g][7:1], (fe_rx_byte_v[g] ? fe_rx_byte[g][0] : fe_rx_bit[g])};
+      wire [7:0] sm_fe_rx_mux = fe_rx_byte[g];
 
       cw_sm_core #(
         .IMEM_ADDR_W (IMEM_ADDR_W),
@@ -700,6 +700,7 @@ module tt_um_wayne_protocol_emulator (
                    crc_result[31:16], crc_raw,
                    sm_stalled[0], sm_stalled[1],
                    fe_dpll_unlock[0], fe_dpll_unlock[1],
+                   fe_rx_bit[0], fe_rx_bit[1],
                    1'b0};
 
 endmodule
