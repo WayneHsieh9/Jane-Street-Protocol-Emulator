@@ -1102,17 +1102,9 @@ class ChronoWireISS:
         self.uio_out = comb_out
         self.uio_in = resolved_in
 
-        # Resolve uo_out[7:0] = combined out_bus[15:8] (SM1 overrides SM0 on conflict)
-        uo = 0
-        for bit in range(8):
-            pin = 8 + bit
-            val = 0
-            if (self.oe_bus[0] >> pin) & 1:
-                val = (self.out_bus[0] >> pin) & 1
-            if (self.oe_bus[1] >> pin) & 1:
-                val = (self.out_bus[1] >> pin) & 1
-            uo |= val << bit
-        self.uo_out = uo
+        # Resolve uo_out[7:0] = combined out_bus[15:8] (dedicated outputs; no OE gate;
+        # matches tt_um_wayne_protocol_emulator.sv where pins 15:8 have no uio_oe register)
+        self.uo_out = ((self.out_bus[0] | self.out_bus[1]) >> 8) & 0xFF
 
     # ------------------------------------------------------------------
     # Status helper
@@ -1189,10 +1181,6 @@ class ChronoWireISS:
         instr_delay = ss_del & ((1 << delay_bits) - 1)
         side_val = (ss_del >> delay_bits) if c.sideset_cnt > 0 else 0
 
-        # Side-set applies immediately (even during stall cycles!)
-        if c.sideset_cnt > 0:
-            self._apply_pin_write(sm, c.sideset_base, c.sideset_cnt, side_val)
-
         stalled = False
         jumped = False
         next_pc = ctx.pc
@@ -1262,8 +1250,8 @@ class ChronoWireISS:
                     val = ctx.y & mask
                 elif src == 3:  # NULL
                     val = 0
-                elif src == 4:  # STATUS
-                    val = self._status_bit(sm) & mask
+                elif src == 4:  # STATUS (all-1s when asserted, matching MOV STATUS & RTL)
+                    val = 0xFFFF if self._status_bit(sm) else 0
                 elif src == 5:  # FE_RX
                     if cnt == 1:
                         val = self.fe[sm].pop_rx_bit() & 1
@@ -1275,18 +1263,26 @@ class ChronoWireISS:
                     val = self.crc.result & mask
 
                 if c.in_right:
-                    ctx.isr = (((val & mask) << (16 - cnt)) | (ctx.isr >> cnt)) & 0xFFFF
+                    new_isr = (((val & mask) << (16 - cnt)) | (ctx.isr >> cnt)) & 0xFFFF
                 else:
-                    ctx.isr = ((ctx.isr << cnt) | (val & mask)) & 0xFFFF
-                ctx.isr_cnt = min(16, ctx.isr_cnt + cnt)
+                    new_isr = ((ctx.isr << cnt) | (val & mask)) & 0xFFFF
+                new_isr_cnt = min(16, ctx.isr_cnt + cnt)
 
-                if c.autopush and ctx.isr_cnt >= c.eff_push_thresh:
-                    if not self.rx_fifo[sm].full:
-                        self.rx_fifo[sm].push(ctx.isr & 0xFF)
+                if c.autopush and new_isr_cnt >= c.eff_push_thresh:
+                    if self.rx_fifo[sm].full:
+                        stalled = True
+                    else:
+                        push_byte = (
+                            (new_isr >> 8) & 0xFF
+                            if (c.in_right and c.eff_push_thresh <= 8)
+                            else (new_isr & 0xFF)
+                        )
+                        self.rx_fifo[sm].push(push_byte)
                         ctx.isr = 0
                         ctx.isr_cnt = 0
-                    else:
-                        stalled = True
+                else:
+                    ctx.isr = new_isr
+                    ctx.isr_cnt = new_isr_cnt
 
         elif op == OP_OUT:
             dst = (payload >> 5) & 0x7
@@ -1294,19 +1290,20 @@ class ChronoWireISS:
             cnt = 16 if cnt == 0 else cnt
             mask = (1 << cnt) - 1
 
-            # Autopull before shifting if OSR is empty
-            if c.autopull and ctx.osr_cnt == 0:
-                popped = self.tx_fifo[sm].pop()
-                if popped is None:
-                    ctx.stalled = True
-                    return
-                ctx.osr = popped & 0xFF
-                ctx.osr_cnt = 8
-
-            # Stall on OUT FE_TX when front-end is not ready
+            # Stall on OUT FE_TX when front-end is not ready (before pre-shift autopull)
             if dst == 6 and not self.fe[sm].tx_ready:
                 stalled = True
+            elif c.autopull and ctx.osr_cnt == 0 and self.tx_fifo[sm].empty:
+                stalled = True
             else:
+                # Pre-shift autopull when OSR is already empty
+                did_pre_autopull = False
+                if c.autopull and ctx.osr_cnt == 0:
+                    popped = self.tx_fifo[sm].pop()
+                    ctx.osr = (popped or 0) & 0xFF
+                    ctx.osr_cnt = 8
+                    did_pre_autopull = True
+
                 if c.out_right:
                     val = ctx.osr & mask
                     ctx.osr = (ctx.osr >> cnt) & 0xFFFF
@@ -1335,8 +1332,8 @@ class ChronoWireISS:
                 elif dst == 7:  # CRC
                     self.crc.feed_data(val, cnt)
 
-                # Post-shift autopull (spec: autopull if enabled & osr_cnt == 0)
-                if c.autopull and ctx.osr_cnt == 0 and not self.tx_fifo[sm].empty:
+                # Eager post-shift autopull (skipped if pre-shift autopull already ran this cycle)
+                if not did_pre_autopull and c.autopull and ctx.osr_cnt == 0 and not self.tx_fifo[sm].empty:
                     popped = self.tx_fifo[sm].pop()
                     if popped is not None:
                         ctx.osr = popped & 0xFF
@@ -1379,8 +1376,8 @@ class ChronoWireISS:
             dst = (payload >> 5) & 0x7
             mop = (payload >> 3) & 0x3
             src = payload & 0x7
-            if src == 0:  # PINS
-                val = in_bus & 0xFFFF
+            if src == 0:  # PINS (rotated right by in_base, matching RTL read_pins_shifted)
+                val = (((in_bus << 16) | in_bus) >> (c.in_base & 0xF)) & 0xFFFF
             elif src == 1:  # X
                 val = ctx.x & 0xFFFF
             elif src == 2:  # Y
@@ -1476,6 +1473,11 @@ class ChronoWireISS:
                     stalled = True
                 else:
                     self.fe[sm].enqueue_tx_bits(imm & 1, 1)
+
+        # Side-set applies immediately (even during stall cycles!) and takes
+        # priority over OUT/SET/MOV on overlapping pins (matching cw_sm_exec.sv).
+        if c.sideset_cnt > 0:
+            self._apply_pin_write(sm, c.sideset_base, c.sideset_cnt, side_val)
 
         ctx.stalled = stalled
         if not stalled:
