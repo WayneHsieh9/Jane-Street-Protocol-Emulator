@@ -15,11 +15,14 @@
   "//": "Users have reported that values up to 80 worked well for them.",
   "PL_TARGET_DENSITY_PCT": 50,
   "SYNTH_SHARE_RESOURCES": 0,
+  "SYNTH_STRATEGY": "DELAY 0",
 
-  "//": "CLOCK_PERIOD - 25.0 ns (40 MHz) for clean slow-corner STA closure (44.35 MHz worst / 70.22 MHz typ / 106.73 MHz fast).",
-  "CLOCK_PERIOD": 25.0,
+  "//": "CLOCK_PERIOD - 16.667 ns (60 MHz) target with delay-oriented synthesis and resizer margins.",
+  "CLOCK_PERIOD": 16.667,
 
-  "//": "Hold slack margin - Increase them in case you are getting hold violations.",
+  "//": "Setup/hold slack margins - slightly overfix timing during placement and global routing.",
+  "PL_RESIZER_SETUP_SLACK_MARGIN": 0.2,
+  "GRT_RESIZER_SETUP_SLACK_MARGIN": 0.2,
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
   "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.05,
 
