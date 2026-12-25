@@ -1,42 +1,58 @@
+# ChronoWire — Programmable Protocol Emulator ASIC
+
 ![](../../workflows/gds/badge.svg) ![](../../workflows/docs/badge.svg) ![](../../workflows/test/badge.svg) ![](../../workflows/fpga/badge.svg)
 
-# Tiny Tapeout Verilog Project Template
+Submission for the **[Jane Street Protocol Emulator ASIC Challenge](https://blog.janestreet.com/protocol-emulator-asic-competition/)** targeting **Tiny Tapeout IHP 130 nm CMOS5L (`ttihp27a`, 8×4 tiles, 60 MHz)**.
 
-- [Read the documentation for project](docs/info.md)
+Instead of hardcoding fixed protocol peripherals or building a bare PIO clone, **ChronoWire** composes **two compact 16-bit PIO+ sequencer cores** with a **generic mathematical front-end** — programmable line coding (`RAW` / `NRZI` / `MANCHESTER`), bit-stuffing (`N=0..7`), micro-DPLL clock recovery, and a shared 1–32 bit GF(2) CRC/LFSR/PRBS engine with fault injection.
 
-## What is Tiny Tapeout?
+- **Architecture & Frozen v1.0 ISA/CSR Spec:** [docs/architecture.md](docs/architecture.md)
+- **Tiny Tapeout Datasheet:** [docs/info.md](docs/info.md)
+- **Verification Strategy, Formal Proofs & AI Disclosure:** [docs/verification.md](docs/verification.md)
 
-Tiny Tapeout is an educational project that aims to make it easier and cheaper than ever to get your digital and analog designs manufactured on a real chip.
+## Verified Protocols & Capabilities
+| Protocol / Test | Rate / Config | How ChronoWire Implements It | Status |
+|---|---|---|---|
+| **Host SPI Loader & CRC** | Mode 0, zero-CDC | Oversampled in 60 MHz `clk`; IMEM/CSR/CRC readback, single-step debug | `PASS` (`cocotb`) |
+| **UART TX & RX** | 8N1 (tested 500 kbps) | Pure SM firmware (`uart_tx.asm`, `uart_rx.asm`), 8× oversample | `PASS` (`cocotb` + ISS) |
+| **SPI Controller** | Modes 0–1 (10 ns pad delay) | `OUT`/`IN` + `side-set` SCK/CS_n, full-duplex | `PASS` (`cocotb` + ISS) |
+| **I2C Controller** | Open-drain, ACK/NACK | `od_en=1`, `WAIT 1 GPIO SCL` clock stretching, 0 OD violations | `PASS` (`cocotb` + ISS) |
+| **WS2812B (NeoPixel)** | 800 kHz (1.25 µs/bit) | Exact 60 MHz asymmetric pulse timing (`25/50` clk cycles) | `PASS` (`cocotb` + ISS) |
+| **Concurrent Dual-SM** | SM0 UART + SM1 SPI | Independent `jmp_base` boot offsets, zero cross-talk | `PASS` (`cocotb`) |
+| **Low-Speed USB** | 1.5 Mbps (40 cyc/bit) | `NRZI` + `N=6` stuffer + diff D+/D− + SE0 EOP + DPLL + CRC-5/16 | `PASS` (`cocotb` + ISS) |
+| **10BASE-T Ethernet** | 10 Mbps (6 cyc/bit, 3/half) | IEEE 802.3 Manchester + diff TD+/TD− + DPLL + CRC-32 | `PASS` (`cocotb` + ISS) |
 
-To learn more and get started, visit https://tinytapeout.com.
+## Repository Layout
+```text
+src/         Synthesizable SystemVerilog (cw_pkg, cw_imem, cw_fifo, cw_host_spi,
+             cw_front_end, cw_crc_lfsr, cw_sm_core, tt_um_wayne_protocol_emulator)
+tools/       2-pass Python assembler & disassembler (tools/asm.py)
+sim/         Cycle-accurate golden Python ISS (sim/iss.py)
+firmware/    Example protocol programs (.asm)
+test/        Full-chip cocotb 2.x suite + reusable BFMs (test/bfms/)
+tests_py/    Assembler, ISS, codec, stuffer, and CRC unit tests (26/26 pass)
+formal/      SymbiYosys formal specs & proofs (stuffer k-induction, FIFO BMC, CRC)
+docs/        Architecture spec, datasheet, verification write-up
+```
 
-## Set up your Verilog project
+## Quick Start
+```bash
+# Assembler & golden ISS unit tests (Python stdlib only)
+python3 -m unittest tests_py/test_asm_iss.py -v
 
-1. Add your Verilog files to the `src` folder.
-2. Edit the [info.yaml](info.yaml) and update information about your project, paying special attention to the `source_files` and `top_module` properties. If you are upgrading an existing Tiny Tapeout project, check out our [online info.yaml migration tool](https://tinytapeout.github.io/tt-yaml-upgrade-tool/).
-3. Edit [docs/info.md](docs/info.md) and add a description of your project.
-4. Adapt the testbench to your design. See [test/README.md](test/README.md) for more information.
+# Assemble firmware
+python3 tools/asm.py firmware/uart_tx.asm --format hex
 
-The GitHub action will automatically build the ASIC files using [LibreLane](https://www.zerotoasiccourse.com/terminology/librelane/).
+# Full-chip cocotb RTL simulation (requires iverilog + cocotb, e.g. OSS CAD Suite)
+source ~/oss-cad-suite/environment
+cd test && make
 
-## Enable GitHub actions to build the results page
+# Formal proofs (SymbiYosys + bitwuzla/z3)
+sby -f formal/stuffer_roundtrip.sby
+sby -f formal/fifo.sby
+```
 
-- [Enabling GitHub Pages](https://tinytapeout.com/faq/#my-github-action-is-failing-on-the-pages-part)
-
-## Resources
-
-- [FAQ](https://tinytapeout.com/faq/)
-- [Digital design lessons](https://tinytapeout.com/digital_design/)
-- [Learn how semiconductors work](https://tinytapeout.com/siliwiz/)
-- [Join the community](https://tinytapeout.com/discord)
-- [Build your design locally](https://www.tinytapeout.com/guides/local-hardening/)
-
-## What next?
-
-- [Submit your design to the next shuttle](https://app.tinytapeout.com/).
-- Edit [this README](README.md) and explain your design, how it works, and how to test it.
-- Share your project on your social network of choice:
-  - LinkedIn [#tinytapeout](https://www.linkedin.com/search/results/content/?keywords=%23tinytapeout) [@TinyTapeout](https://www.linkedin.com/company/100708654/)
-  - Mastodon [#tinytapeout](https://chaos.social/tags/tinytapeout) [@matthewvenn](https://chaos.social/@matthewvenn)
-  - X (formerly Twitter) [#tinytapeout](https://twitter.com/hashtag/tinytapeout) [@tinytapeout](https://twitter.com/tinytapeout)
-  - Bluesky [@tinytapeout.com](https://bsky.app/profile/tinytapeout.com)
+## Design Highlights & Upgrade Seams
+- **SRAM-ready IMEM wrapper (`cw_imem`):** starts with a 128×16-bit flip-flop array for fast iteration, cleanly isolated for drop-in IHP CMOS5L SRAM macro replacement.
+- **Barrel-threaded slot wheel seam (`cw_sm_core`):** separates runtime context (`sm_ctx_t`) from the combinational step engine, allowing future swapping to a programmable TDM slot wheel.
+- **CI/PDK compatibility:** uses explicit `cw_pkg::` qualifiers verified clean on both **`yowasp-yosys 0.55`** (Tiny Tapeout CI) and **Yosys 0.72**, plus **Verilator 5.055 `--lint-only -Wall`** (0 warnings, 0 latches, 0 combinational loops).
