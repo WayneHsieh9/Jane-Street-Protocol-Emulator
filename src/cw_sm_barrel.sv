@@ -109,6 +109,8 @@ module cw_sm_barrel #(
   // Hold 1-cycle front-end RX valid pulses until the owning SM executes a slot
   logic [1:0]      fe_rx_byte_pend_q;
   logic [1:0]      fe_rx_bit_pend_q;
+  // Pre-decoded (ctx*_q.clkdiv_cnt == 0) flags to keep 16-bit compare off critical path
+  logic [1:0]      clkdiv_zero_q;
 
   wire [7:0] fe_events0_eff = {
     fe_events0[7:2],
@@ -129,8 +131,8 @@ module cw_sm_barrel #(
   assign pin_od_en1   = cfg1_od_en;
 
   // Ready flags: free-running clkdiv hits 0 while enabled, OR latched single-step
-  wire rdy0_run  = en[0] && (ctx0_q.clkdiv_cnt == 16'd0);
-  wire rdy1_run  = en[1] && (ctx1_q.clkdiv_cnt == 16'd0);
+  wire rdy0_run  = en[0] && clkdiv_zero_q[0];
+  wire rdy1_run  = en[1] && clkdiv_zero_q[1];
   wire rdy0_step = !en[0] && (step_pulse || pend_step_q[0]);
   wire rdy1_step = !en[1] && (step_pulse || pend_step_q[1]);
   wire rdy0      = rdy0_run || rdy0_step;
@@ -318,6 +320,7 @@ module cw_sm_barrel #(
       pend_step_q       <= 2'b00;
       fe_rx_byte_pend_q <= 2'b00;
       fe_rx_bit_pend_q  <= 2'b00;
+      clkdiv_zero_q     <= 2'b11;
     end else if (soft_rst) begin
       ctx0_q            <= '0;
       ctx0_q.pc         <= cfg0_jmp_base;
@@ -327,9 +330,10 @@ module cw_sm_barrel #(
       pend_step_q       <= 2'b00;
       fe_rx_byte_pend_q <= 2'b00;
       fe_rx_bit_pend_q  <= 2'b00;
+      clkdiv_zero_q     <= 2'b11;
     end else begin
-      // Advance 4-slot TDM wheel every cycle
-      slot_q <= slot_q + 2'd1;
+      // Park 4-slot wheel at slot 0 while both SMs are idle for deterministic start
+      slot_q <= (en == 2'b00) ? 2'd0 : (slot_q + 2'd1);
 
       // Latch 1-cycle FE RX pulses until the owning SM executes a cycle
       // (clear takes priority on same-cycle observation to prevent double-read)
@@ -346,18 +350,22 @@ module cw_sm_barrel #(
       if (sel0) begin
         ctx0_q            <= ex_ctx_out_s;
         ctx0_q.clkdiv_cnt <= cfg0_clkdiv;
-      end else if (en[0] && (ctx0_q.clkdiv_cnt != 16'd0)) begin
+        clkdiv_zero_q[0]  <= (cfg0_clkdiv == 16'd0);
+      end else if (en[0] && !clkdiv_zero_q[0]) begin
         ctx0_q.clkdiv_cnt <= ctx0_q.clkdiv_cnt - 16'd1;
         ctx0_q.ts_cnt     <= ctx0_q.ts_cnt + 16'd1;
+        clkdiv_zero_q[0]  <= (ctx0_q.clkdiv_cnt == 16'd1);
       end
 
       // Context 1 update
       if (sel1) begin
         ctx1_q            <= ex_ctx_out_s;
         ctx1_q.clkdiv_cnt <= cfg1_clkdiv;
-      end else if (en[1] && (ctx1_q.clkdiv_cnt != 16'd0)) begin
+        clkdiv_zero_q[1]  <= (cfg1_clkdiv == 16'd0);
+      end else if (en[1] && !clkdiv_zero_q[1]) begin
         ctx1_q.clkdiv_cnt <= ctx1_q.clkdiv_cnt - 16'd1;
         ctx1_q.ts_cnt     <= ctx1_q.ts_cnt + 16'd1;
+        clkdiv_zero_q[1]  <= (ctx1_q.clkdiv_cnt == 16'd1);
       end
     end
   end
