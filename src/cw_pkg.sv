@@ -39,7 +39,8 @@ package cw_pkg;
   localparam logic [1:0] WAIT_IRQ     = 2'd2;
   localparam logic [1:0] WAIT_FE      = 2'd3;
 
-  // FE_EVENT indices
+  // FE_EVENT indices (all 8 exposed to firmware via WAIT FE_EVENT)
+  /* verilator lint_off UNUSEDPARAM */
   localparam logic [2:0] FE_EV_RX_BIT   = 3'd0;
   localparam logic [2:0] FE_EV_RX_BYTE  = 3'd1;
   localparam logic [2:0] FE_EV_SE0      = 3'd2;
@@ -48,6 +49,7 @@ package cw_pkg;
   localparam logic [2:0] FE_EV_LOCK     = 3'd5;
   localparam logic [2:0] FE_EV_TX_RDY   = 3'd6;
   localparam logic [2:0] FE_EV_RX_EOP   = 3'd7;
+  /* verilator lint_on UNUSEDPARAM */
 
   // IN sources [7:5]
   localparam logic [2:0] IN_PINS      = 3'd0;
