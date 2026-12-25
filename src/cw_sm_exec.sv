@@ -98,6 +98,52 @@ module cw_sm_exec #(
     read_pins_shifted = 16'({bus, bus} >> base);
   endfunction
 
+  function automatic logic [15:0] mask16_lut(input logic [4:0] n);
+    unique case (n)
+      5'd0:    mask16_lut = 16'h0000;
+      5'd1:    mask16_lut = 16'h0001;
+      5'd2:    mask16_lut = 16'h0003;
+      5'd3:    mask16_lut = 16'h0007;
+      5'd4:    mask16_lut = 16'h000F;
+      5'd5:    mask16_lut = 16'h001F;
+      5'd6:    mask16_lut = 16'h003F;
+      5'd7:    mask16_lut = 16'h007F;
+      5'd8:    mask16_lut = 16'h00FF;
+      5'd9:    mask16_lut = 16'h01FF;
+      5'd10:   mask16_lut = 16'h03FF;
+      5'd11:   mask16_lut = 16'h07FF;
+      5'd12:   mask16_lut = 16'h0FFF;
+      5'd13:   mask16_lut = 16'h1FFF;
+      5'd14:   mask16_lut = 16'h3FFF;
+      5'd15:   mask16_lut = 16'h7FFF;
+      default: mask16_lut = 16'hFFFF;
+    endcase
+  endfunction
+
+  function automatic logic [7:0] pin_mask8_lut(input logic [2:0] cnt_m1);
+    unique case (cnt_m1)
+      3'd0: pin_mask8_lut = 8'h01;
+      3'd1: pin_mask8_lut = 8'h03;
+      3'd2: pin_mask8_lut = 8'h07;
+      3'd3: pin_mask8_lut = 8'h0F;
+      3'd4: pin_mask8_lut = 8'h1F;
+      3'd5: pin_mask8_lut = 8'h3F;
+      3'd6: pin_mask8_lut = 8'h7F;
+      3'd7: pin_mask8_lut = 8'hFF;
+    endcase
+  endfunction
+
+  function automatic logic [15:0] rotl16(
+    input logic [15:0] v,
+    input logic [3:0]  sh
+  );
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic [31:0] tmp;
+    /* verilator lint_on UNUSEDSIGNAL */
+    tmp    = {v, v} << sh;
+    rotl16 = tmp[31:16];
+  endfunction
+
   // -------------------------------------------------------------------------
   // Runtime Context State (swap point for future barrel-threaded slot wheel)
 
@@ -149,7 +195,17 @@ module cw_sm_exec #(
 
   logic        jmp_take;
   logic        wait_val;
-  logic [3:0]  pin_cnt;
+
+  // Shared single-shift pin-write descriptor (collapses 5 indexed loops)
+  logic        pw_val_en;
+  logic        pw_dir_en;
+  logic [3:0]  pw_base;
+  logic [7:0]  pw_mask8;
+  logic [7:0]  pw_data8;
+  logic [15:0] pw_val_rot;
+  logic [15:0] pw_we_rot;
+  logic [15:0] ss_val_rot;
+  logic [15:0] ss_we_rot;
 
   always_comb begin
     // Defaults: hold runtime context, deassert all single-cycle side effects
@@ -258,7 +314,15 @@ module cw_sm_exec #(
     mov_val          = 16'd0;
     jmp_take         = 1'b0;
     wait_val         = 1'b0;
-    pin_cnt          = 4'd0;
+    pw_val_en        = 1'b0;
+    pw_dir_en        = 1'b0;
+    pw_base          = cfg_out_base;
+    pw_mask8         = 8'd0;
+    pw_data8         = 8'd0;
+    pw_val_rot       = 16'd0;
+    pw_we_rot        = 16'd0;
+    ss_val_rot       = 16'd0;
+    ss_we_rot        = 16'd0;
 
     // Free-running timestamp counter when active (overridden by CTRL_TS_RST below)
     if (exec_valid) begin
@@ -329,8 +393,8 @@ module cw_sm_exec #(
           // 010: IN src[7:5], cnt[4:0] (0=16)
           // -----------------------------------------------------------------
           cw_pkg::OP_IN: begin
-            cnt    = (operands[4:0] == 5'd0 || operands[4:0] > 5'd16) ? 5'd16 : operands[4:0];
-            mask16 = (cnt == 5'd16) ? 16'hFFFF : ((16'h0001 << cnt) - 16'h0001);
+            cnt    = (operands[4] || (operands[3:0] == 4'd0)) ? 5'd16 : {1'b0, operands[3:0]};
+            mask16 = mask16_lut(cnt);
 
             unique case (operands[7:5])
               cw_pkg::IN_PINS:   in_src_val = read_pins_shifted(in_bus, cfg_in_base);
@@ -376,8 +440,8 @@ module cw_sm_exec #(
           // 011: OUT dst[7:5], cnt[4:0] (0=16)
           // -----------------------------------------------------------------
           cw_pkg::OP_OUT: begin
-            cnt    = (operands[4:0] == 5'd0 || operands[4:0] > 5'd16) ? 5'd16 : operands[4:0];
-            mask16 = (cnt == 5'd16) ? 16'hFFFF : ((16'h0001 << cnt) - 16'h0001);
+            cnt    = (operands[4] || (operands[3:0] == 4'd0)) ? 5'd16 : {1'b0, operands[3:0]};
+            mask16 = mask16_lut(cnt);
 
             if (operands[7:5] == cw_pkg::OUT_FE_TX && !fe_events[cw_pkg::FE_EV_TX_RDY]) begin
               stall = 1'b1;
@@ -402,8 +466,7 @@ module cw_sm_exec #(
                 // MSB-first relative to valid bits in OSR[cur_osr_cnt-1:0]
                 out_shift = (cur_osr_cnt > cnt) ? (cur_osr_cnt - cnt) : 5'd0;
                 out_val   = (cur_osr >> out_shift) & mask16;
-                new_osr   = (out_shift == 5'd0) ? 16'd0
-                                                : (cur_osr & ((16'h0001 << out_shift) - 16'h0001));
+                new_osr   = cur_osr & mask16_lut(out_shift);
               end
 
               new_osr_cnt = (cur_osr_cnt > cnt) ? (cur_osr_cnt - cnt) : 5'd0;
@@ -418,26 +481,21 @@ module cw_sm_exec #(
                 ctx_d.osr_cnt = new_osr_cnt;
               end
 
-              pin_cnt = {1'b0, cfg_out_cnt_m1} + 4'd1;
               unique case (operands[7:5])
                 cw_pkg::OUT_PINS: begin
-                  for (int k = 0; k < 8; k++) begin
-                    if (4'(k) < pin_cnt) begin
-                      pin_out_val[cfg_out_base + 4'(k)] = out_val[k];
-                      pin_out_we[cfg_out_base  + 4'(k)] = 1'b1;
-                    end
-                  end
+                  pw_val_en = 1'b1;
+                  pw_base   = cfg_out_base;
+                  pw_mask8  = pin_mask8_lut(cfg_out_cnt_m1);
+                  pw_data8  = out_val[7:0];
                 end
                 cw_pkg::OUT_X:    ctx_d.x = out_val;
                 cw_pkg::OUT_Y:    ctx_d.y = out_val;
                 cw_pkg::OUT_NULL: ;
                 cw_pkg::OUT_PINDIRS: begin
-                  for (int k = 0; k < 8; k++) begin
-                    if (4'(k) < pin_cnt) begin
-                      pin_dir_val[cfg_out_base + 4'(k)] = out_val[k];
-                      pin_dir_we[cfg_out_base  + 4'(k)] = 1'b1;
-                    end
-                  end
+                  pw_dir_en = 1'b1;
+                  pw_base   = cfg_out_base;
+                  pw_mask8  = pin_mask8_lut(cfg_out_cnt_m1);
+                  pw_data8  = out_val[7:0];
                 end
                 cw_pkg::OUT_PC: begin
                   pc_override      = 1'b1;
@@ -519,15 +577,12 @@ module cw_sm_exec #(
               default:            mov_val = mov_src_val;
             endcase
 
-            pin_cnt = {1'b0, cfg_out_cnt_m1} + 4'd1;
             unique case (operands[7:5])
               cw_pkg::MOV_PINS: begin
-                for (int k = 0; k < 8; k++) begin
-                  if (4'(k) < pin_cnt) begin
-                    pin_out_val[cfg_out_base + 4'(k)] = mov_val[k];
-                    pin_out_we[cfg_out_base  + 4'(k)] = 1'b1;
-                  end
-                end
+                pw_val_en = 1'b1;
+                pw_base   = cfg_out_base;
+                pw_mask8  = pin_mask8_lut(cfg_out_cnt_m1);
+                pw_data8  = mov_val[7:0];
               end
               cw_pkg::MOV_X: ctx_d.x = mov_val;
               cw_pkg::MOV_Y: ctx_d.y = mov_val;
@@ -587,25 +642,20 @@ module cw_sm_exec #(
           // 111: SET dst[7:5], imm[4:0]
           // -----------------------------------------------------------------
           cw_pkg::OP_SET: begin
-            pin_cnt = {1'b0, cfg_set_cnt_m1} + 4'd1;
             unique case (operands[7:5])
               cw_pkg::SET_PINS: begin
-                for (int k = 0; k < 8; k++) begin
-                  if (4'(k) < pin_cnt) begin
-                    pin_out_val[cfg_set_base + 4'(k)] = (k < 5) ? operands[k] : 1'b0;
-                    pin_out_we[cfg_set_base  + 4'(k)] = 1'b1;
-                  end
-                end
+                pw_val_en = 1'b1;
+                pw_base   = cfg_set_base;
+                pw_mask8  = pin_mask8_lut(cfg_set_cnt_m1);
+                pw_data8  = {3'b000, operands[4:0]};
               end
               cw_pkg::SET_X: ctx_d.x = {11'd0, operands[4:0]};
               cw_pkg::SET_Y: ctx_d.y = {11'd0, operands[4:0]};
               cw_pkg::SET_PINDIRS: begin
-                for (int k = 0; k < 8; k++) begin
-                  if (4'(k) < pin_cnt) begin
-                    pin_dir_val[cfg_set_base + 4'(k)] = (k < 5) ? operands[k] : 1'b0;
-                    pin_dir_we[cfg_set_base  + 4'(k)] = 1'b1;
-                  end
-                end
+                pw_dir_en = 1'b1;
+                pw_base   = cfg_set_base;
+                pw_mask8  = pin_mask8_lut(cfg_set_cnt_m1);
+                pw_data8  = {3'b000, operands[4:0]};
               end
               cw_pkg::SET_JMP_BASE: begin
                 jmp_base_we    = 1'b1;
@@ -622,14 +672,17 @@ module cw_sm_exec #(
           default: ;
         endcase
 
-        // Side-set applies immediately on execution (including during stalls!)
-        // and takes priority over OUT/SET/MOV on overlapping pins.
-        for (int k = 0; k < 3; k++) begin
-          if (ss_mask[k]) begin
-            pin_out_val[cfg_sideset_base + 4'(k)] = ss_val[k];
-            pin_out_we[cfg_sideset_base  + 4'(k)] = 1'b1;
-          end
-        end
+        // Apply single shared pin-write shift, then side-set overlay
+        // (side-set applies immediately on stalls and overrides overlapping pins).
+        pw_val_rot  = rotl16({8'd0, pw_data8 & pw_mask8}, pw_base);
+        pw_we_rot   = rotl16({8'd0, pw_mask8},            pw_base);
+        ss_val_rot  = rotl16({13'd0, ss_val & ss_mask},   cfg_sideset_base);
+        ss_we_rot   = rotl16({13'd0, ss_mask},            cfg_sideset_base);
+
+        pin_out_val = (ss_we_rot & ss_val_rot) | (~ss_we_rot & (pw_val_en ? pw_val_rot : 16'd0));
+        pin_out_we  = ss_we_rot | (pw_val_en ? pw_we_rot : 16'd0);
+        pin_dir_val = pw_dir_en ? pw_val_rot : 16'd0;
+        pin_dir_we  = pw_dir_en ? pw_we_rot  : 16'd0;
 
         // Advance PC and load delay_cnt if not stalled
         if (stall) begin
