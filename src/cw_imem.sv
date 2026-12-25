@@ -62,6 +62,7 @@ module cw_imem #(
       end
     end else begin : gen_no_rst_mem
       // Note: rst_n unused in this configuration; suitable for SRAM macro drop-in
+      wire _unused_rst_n = &{1'b0, rst_n};
       always_ff @(posedge clk) begin
         if (host_wr) begin
           mem[host_addr] <= host_wdata;

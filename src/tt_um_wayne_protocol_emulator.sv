@@ -78,26 +78,27 @@ module tt_um_wayne_protocol_emulator (
   );
 
   // =========================================================================
-  // Shared IMEM (128x16 FF array; drop-in seam for IHP CMOS5L SRAM later)
+  // Shared IMEM (FF-first 64x16 instance, no reset to avoid routing/reset
+  // congestion; 7-bit SM/host buses kept intact for IHP CMOS5L SRAM drop-in)
   // =========================================================================
   logic [IMEM_ADDR_W-1:0] sm_imem_addr  [NUM_SM];
   logic [INSTR_W-1:0]     sm_imem_rdata [NUM_SM];
 
   cw_imem #(
-    .DEPTH     (cw_pkg::IMEM_DEPTH),
-    .ADDR_W    (IMEM_ADDR_W),
+    .DEPTH     (64),
+    .ADDR_W    (6),
     .DATA_W    (INSTR_W),
-    .RESET_MEM (1'b1)
+    .RESET_MEM (1'b0)
   ) u_imem (
     .clk        (clk),
     .rst_n      (rst_n),
     .host_wr    (host_imem_wr),
-    .host_addr  (host_imem_addr),
+    .host_addr  (host_imem_addr[5:0]),
     .host_wdata (host_imem_wdata),
     .host_rdata (host_imem_rdata),
-    .sm0_addr   (sm_imem_addr[0]),
+    .sm0_addr   (sm_imem_addr[0][5:0]),
     .sm0_rdata  (sm_imem_rdata[0]),
-    .sm1_addr   (sm_imem_addr[1]),
+    .sm1_addr   (sm_imem_addr[1][5:0]),
     .sm1_rdata  (sm_imem_rdata[1])
   );
 
@@ -697,6 +698,7 @@ module tt_um_wayne_protocol_emulator (
 
   // Unused inputs / signals tie-off to prevent lint warnings
   wire _unused = &{ena, ui_in[3], host_csr_rd, host_ctrl_flags[7:5],
+                   host_imem_addr[6], sm_imem_addr[0][6], sm_imem_addr[1][6],
                    crc_result[31:16], crc_raw,
                    sm_stalled[0], sm_stalled[1],
                    fe_dpll_unlock[0], fe_dpll_unlock[1],
