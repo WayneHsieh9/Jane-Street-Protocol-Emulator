@@ -55,19 +55,47 @@ module cw_front_end (
 );
   // =========================================================================
   // Shared bit-period timing helpers (Q12.4: 1 clk cycle = 16'h0010)
+  // Registered from static CSR config to keep combinational paths short.
   // =========================================================================
-  logic [15:0] bit_period;
-  logic [15:0] half_period;
-  logic [15:0] tx_step_period;
+  logic [15:0] bit_period_d;
+  logic [15:0] half_period_d;
+  logic [15:0] tx_step_period_d;
+  logic [15:0] bit_period_q;
+  logic [15:0] bit_period_m1_q;
+  logic [15:0] tx_step_m1_q;
+  logic [16:0] half_period_q;
+  logic [16:0] qtr_period_q;
+  logic [16:0] three_qtr_q;
+  logic [16:0] manch_win_max_q;
 
   always_comb begin
     // Clamp minimum period to 1.0 clk cycle (0x0010)
-    bit_period  = (fe_period_q8_4 < 16'h0010) ? 16'h0010 : fe_period_q8_4;
-    half_period = {1'b0, bit_period[15:1]};
+    bit_period_d  = (fe_period_q8_4 < 16'h0010) ? 16'h0010 : fe_period_q8_4;
+    half_period_d = {1'b0, bit_period_d[15:1]};
     if (codec_mode == cw_pkg::CODEC_MANCH) begin
-      tx_step_period = (half_period < 16'h0010) ? 16'h0010 : half_period;
+      tx_step_period_d = (half_period_d < 16'h0010) ? 16'h0010 : half_period_d;
     end else begin
-      tx_step_period = bit_period;
+      tx_step_period_d = bit_period_d;
+    end
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      bit_period_q    <= 16'h0280;
+      bit_period_m1_q <= 16'h0270;
+      tx_step_m1_q    <= 16'h0270;
+      half_period_q   <= 17'h00140;
+      qtr_period_q    <= 17'h000A0;
+      three_qtr_q     <= 17'h001E0;
+      manch_win_max_q <= 17'h00320;
+    end else begin
+      bit_period_q    <= bit_period_d;
+      bit_period_m1_q <= bit_period_d - 16'h0010;
+      tx_step_m1_q    <= tx_step_period_d - 16'h0010;
+      half_period_q   <= {2'b00, bit_period_d[15:1]};
+      qtr_period_q    <= {3'b000, bit_period_d[15:2]};
+      three_qtr_q     <= {1'b0, bit_period_d} - {3'b000, bit_period_d[15:2]};
+      manch_win_max_q <= {1'b0, bit_period_d} + {3'b000, bit_period_d[15:2]};
     end
   end
 
@@ -97,8 +125,8 @@ module cw_front_end (
   always_comb begin
     tx_tick            = (tx_acc < 16'h0010);
     // Carry fractional remainder across bit boundaries for zero long-term drift
-    tx_acc_reload      = tx_acc + tx_step_period - 16'h0010;
-    tx_acc_reload_full = tx_acc + bit_period - 16'h0010;
+    tx_acc_reload      = tx_acc + tx_step_m1_q;
+    tx_acc_reload_full = tx_acc + bit_period_m1_q;
 
     // Ready whenever TX enabled and current bit/state can accept a new bit.
     // Deliberately depends only on registered state (not combinational
@@ -192,13 +220,13 @@ module cw_front_end (
             if (codec_mode == cw_pkg::CODEC_NRZI) begin
               tx_nrzi_state <= codec_tx_next_line(codec_mode, ~stuff_pol, tx_nrzi_state);
             end
-            tx_acc   <= tx_step_period - 16'h0010;
+            tx_acc   <= tx_step_m1_q;
             tx_state <= (codec_mode == cw_pkg::CODEC_MANCH) ? TX_MANCH_H0 : TX_BIT;
           end else if (tx_eop || tx_eop_req) begin
             tx_eop_req    <= 1'b0;
             tx_se0_active <= 1'b1;
             tx_eop_cnt    <= 2'd2;
-            tx_acc        <= bit_period - 16'h0010;
+            tx_acc        <= bit_period_m1_q;
             tx_state      <= TX_EOP;
           end else if (tx_valid) begin
             // Update bit stuffer counter
@@ -218,7 +246,7 @@ module cw_front_end (
             if (codec_mode == cw_pkg::CODEC_NRZI) begin
               tx_nrzi_state <= codec_tx_next_line(codec_mode, tx_bit, tx_nrzi_state);
             end
-            tx_acc   <= tx_step_period - 16'h0010;
+            tx_acc   <= tx_step_m1_q;
             tx_state <= (codec_mode == cw_pkg::CODEC_MANCH) ? TX_MANCH_H0 : TX_BIT;
           end
         end
@@ -328,21 +356,12 @@ module cw_front_end (
                       ((rx_dp_q != rx_dp_prev) || (diff_en && (rx_dm_q != rx_dm_prev)));
 
   // DPLL phase accumulator (17-bit Q13.4 so 1.25 * T never overflows)
-  logic [16:0] bit_period_17;
-  logic [16:0] half_period_17;
-  logic [16:0] qtr_period_17;
-  logic [16:0] three_qtr_17;
-  logic [16:0] manch_win_min;
-  logic [16:0] manch_win_max;
-
-  always_comb begin
-    bit_period_17  = {1'b0, bit_period};
-    half_period_17 = {1'b0, half_period};
-    qtr_period_17  = {3'b000, bit_period[15:2]};
-    three_qtr_17   = bit_period_17 - qtr_period_17;
-    manch_win_min  = three_qtr_17;
-    manch_win_max  = bit_period_17 + qtr_period_17;
-  end
+  wire [16:0] bit_period_17  = {1'b0, bit_period_q};
+  wire [16:0] half_period_17 = half_period_q;
+  wire [16:0] qtr_period_17  = qtr_period_q;
+  wire [16:0] three_qtr_17   = three_qtr_q;
+  wire [16:0] manch_win_min  = three_qtr_q;
+  wire [16:0] manch_win_max  = manch_win_max_q;
 
   function automatic logic signed [17:0] calc_nudge(
     input logic signed [17:0] err,
@@ -355,9 +374,29 @@ module cw_front_end (
         3'd2:    calc_nudge = err >>> 3;
         3'd3:    calc_nudge = err >>> 2;
         3'd4:    calc_nudge = err >>> 1;
-        3'd5:    calc_nudge = (err >>> 1) + (err >>> 2);
+        3'd5:    calc_nudge = err - (err >>> 2);
         3'd6:    calc_nudge = err - (err >>> 3);
         default: calc_nudge = err; // 3'd7: full snap
+      endcase
+    end
+  endfunction
+
+  // Complementary error: err - nudge(err), so (rx_phase + nudge - T + 16)
+  // simplifies to (16 - calc_rem_err(T - rx_phase, gain)) with no extra adder.
+  function automatic logic signed [17:0] calc_rem_err(
+    input logic signed [17:0] err,
+    input logic [2:0]         gain
+  );
+    begin
+      case (gain)
+        3'd0:    calc_rem_err = err;
+        3'd1:    calc_rem_err = err - (err >>> 4);
+        3'd2:    calc_rem_err = err - (err >>> 3);
+        3'd3:    calc_rem_err = err - (err >>> 2);
+        3'd4:    calc_rem_err = err - (err >>> 1);
+        3'd5:    calc_rem_err = err >>> 2;
+        3'd6:    calc_rem_err = err >>> 3;
+        default: calc_rem_err = 18'sd0; // 3'd7: full snap
       endcase
     end
   endfunction
@@ -372,29 +411,28 @@ module cw_front_end (
   logic [1:0]  rx_good_cnt;
 
   // Combinational DPLL phase-error calculation for RAW/NRZI and Manchester
+  logic signed [17:0] dpll_err_late;
   logic signed [17:0] dpll_err_nrzi;
   logic signed [17:0] dpll_nudge_nrzi;
   logic signed [17:0] rx_phase_nudged_nrzi;
-  logic signed [17:0] dpll_err_manch;
-  logic signed [17:0] dpll_nudge_manch;
+  logic signed [17:0] dpll_rem_manch;
   logic signed [17:0] rx_phase_nudged_manch;
   logic [16:0]        rx_phase_inc;
 
   always_comb begin
-    rx_phase_inc = rx_phase + 17'h00010;
+    rx_phase_inc  = rx_phase + 17'h00010;
+    dpll_err_late = $signed({1'b0, bit_period_17}) - $signed({1'b0, rx_phase});
 
     if (rx_phase < half_period_17) begin
       dpll_err_nrzi = -$signed({1'b0, rx_phase});
     end else begin
-      dpll_err_nrzi = $signed({1'b0, bit_period_17 - rx_phase});
+      dpll_err_nrzi = dpll_err_late;
     end
     dpll_nudge_nrzi      = dpll_en ? calc_nudge(dpll_err_nrzi, dpll_gain) : 18'sd0;
-    rx_phase_nudged_nrzi = $signed({1'b0, rx_phase}) + dpll_nudge_nrzi + 18'sd16;
+    rx_phase_nudged_nrzi = $signed({1'b0, rx_phase_inc}) + dpll_nudge_nrzi;
 
-    dpll_err_manch        = $signed({1'b0, bit_period_17}) - $signed({1'b0, rx_phase});
-    dpll_nudge_manch      = dpll_en ? calc_nudge(dpll_err_manch, dpll_gain) : dpll_err_manch;
-    rx_phase_nudged_manch = $signed({1'b0, rx_phase}) + dpll_nudge_manch -
-                            $signed({1'b0, bit_period_17}) + 18'sd16;
+    dpll_rem_manch        = dpll_en ? calc_rem_err(dpll_err_late, dpll_gain) : 18'sd0;
+    rx_phase_nudged_manch = 18'sd16 - dpll_rem_manch;
   end
 
   // Sampled decoded bit event (combinational feed into destuffer/byte packer)
@@ -598,12 +636,18 @@ module cw_front_end (
                 rx_good_cnt <= 2'd0;
               end
 
-              // Nudged phase update with wrap
-              if (rx_phase_nudged_nrzi < 18'sd0) begin
+              // Nudged phase update with wrap using algebraic identity:
+              //   (rx_phase + nudge + 16) - T == 16 - rem_err == rx_phase_nudged_manch
+              // Eliminates the chained >= T comparator and - T subtractor.
+              if (rx_phase >= half_period_17) begin
+                if (rx_phase_nudged_manch >= 18'sd0) begin
+                  rx_phase   <= rx_phase_nudged_manch[16:0];
+                  rx_sampled <= 1'b0;
+                end else begin
+                  rx_phase <= rx_phase_nudged_nrzi[16:0];
+                end
+              end else if (rx_phase_nudged_nrzi < 18'sd0) begin
                 rx_phase <= 17'd0;
-              end else if (rx_phase_nudged_nrzi >= $signed({1'b0, bit_period_17})) begin
-                rx_phase   <= rx_phase_nudged_nrzi[16:0] - bit_period_17;
-                rx_sampled <= 1'b0;
               end else begin
                 rx_phase <= rx_phase_nudged_nrzi[16:0];
               end
