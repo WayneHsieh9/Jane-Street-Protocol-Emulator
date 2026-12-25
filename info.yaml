@@ -1,52 +1,58 @@
 # Tiny Tapeout project information
 project:
-  title:        "Jane Street Protocol Emulator"      
-  author:       "Wayne Hsieh"      
-  discord:      ""      
-  description:  "A PIO-style programmable protocol emulator state machine."      
-  language:     "SystemVerilog" 
-  clock_hz:     50000000       # Target 50MHz for the standard Tiny Tapeout clock
+  title:        "Jane Street Protocol Emulator"
+  author:       "Wayne Hsieh"
+  discord:      ""
+  description:  "Programmable protocol emulator with composable line codecs, bit-stuffer, micro-DPLL, and GF(2) CRC/LFSR fabric."
+  language:     "SystemVerilog"
+  clock_hz:     60000000       # 60 MHz confirmed on the Tiny Tapeout RP2350 demo board
 
-  # The Jane Street challenge allocates a 6x4 area. 
-  # Note: The template comment lists standard TT sizes, but 6x4 is the challenge spec.
-  tiles: "6x4"          
+  # Jane Street Protocol Emulator ASIC Challenge allocation (March 2027 CMOS5L shuttle)
+  tiles: "8x4"
 
   # Top module must be unique.
   top_module:  "tt_um_wayne_protocol_emulator"
 
   source_files:
+    - "cw_pkg.sv"
+    - "cw_imem.sv"
+    - "cw_fifo.sv"
+    - "cw_host_spi.sv"
+    - "cw_front_end.sv"
+    - "cw_crc_lfsr.sv"
+    - "cw_sm_core.sv"
     - "tt_um_wayne_protocol_emulator.sv"
 
 pinout:
-  # Inputs: Dedicated to the "Host Interface" to program your SRAM instructions
+  # Inputs: Host programming interface (oversampled in clk domain) + general protocol inputs
   ui[0]: "host_mosi"
   ui[1]: "host_sck"
-  ui[2]: "host_cs"
-  ui[3]: "host_we"     # Write enable for instruction memory
-  ui[4]: "emul_en"     # Enable the emulator execution
-  ui[5]: ""
-  ui[6]: ""
-  ui[7]: ""
+  ui[2]: "host_cs_n"
+  ui[3]: "host_mode"   # Optional mode/write-enable hint (finalized in architecture spec)
+  ui[4]: "emul_en"
+  ui[5]: "proto_in[0]"
+  ui[6]: "proto_in[1]"
+  ui[7]: "proto_in[2]"
 
-  # Outputs: Dedicated output lines for your protocols (UART TX, SPI MISO, etc.)
-  uo[0]: "uart_tx"
-  uo[1]: "spi_miso"
-  uo[2]: "spi_mosi"
-  uo[3]: "spi_sck"
-  uo[4]: "spi_cs"
-  uo[5]: ""
-  uo[6]: ""
-  uo[7]: ""
+  # Outputs: Host readback + programmable protocol / status outputs
+  uo[0]: "host_miso"
+  uo[1]: "proto_out[0]"
+  uo[2]: "proto_out[1]"
+  uo[3]: "proto_out[2]"
+  uo[4]: "proto_out[3]"
+  uo[5]: "proto_out[4]"
+  uo[6]: "proto_out[5]"
+  uo[7]: "proto_out[6]"
 
-  # Bidirectional pins: Critical for protocols requiring pulling lines low (I2C) or half-duplex
-  uio[0]: "i2c_sda"
-  uio[1]: "i2c_scl"
-  uio[2]: "can_tx"
-  uio[3]: "can_rx"
-  uio[4]: "usb_dp"     # Stretch goal: Low-speed USB D+
-  uio[5]: "usb_dm"     # Stretch goal: Low-speed USB D-
-  uio[6]: "gpio_0"
-  uio[7]: "gpio_1"
+  # Bidirectional pins: Fully software-configurable direction & output-enable (open-drain, half-duplex, differential)
+  uio[0]: "pio[0]"
+  uio[1]: "pio[1]"
+  uio[2]: "pio[2]"
+  uio[3]: "pio[3]"
+  uio[4]: "pio[4]"
+  uio[5]: "pio[5]"
+  uio[6]: "pio[6]"
+  uio[7]: "pio[7]"
 
 # Do not change!
 yaml_version: 6

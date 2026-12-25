@@ -1,0 +1,32 @@
+# SymbiYosys specification for ChronoWire FIFO (src/cw_fifo.sv)
+# Run once src/cw_fifo.sv is available:
+#   sby -f formal/fifo.sby
+#   sby -f formal/fifo.sby prove
+#   sby -f formal/fifo.sby cover
+
+[tasks]
+bmc
+prove
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 24
+prove: mode prove
+prove: depth 12
+cover: mode cover
+cover: depth 24
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal -sv cw_pkg.sv
+read -formal -sv cw_fifo.sv
+read -formal -sv fifo_props.sv
+prep -top cw_fifo_formal
+
+[files]
+src/cw_pkg.sv
+src/cw_fifo.sv
+formal/fifo_props.sv

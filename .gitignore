@@ -11,3 +11,11 @@ test/sim_build
 test/__pycache__/
 test/results.xml
 test/gate_level_netlist.v
+.venv/
+__pycache__/
+formal/*_bmc/
+formal/*_prove/
+formal/*_cover/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

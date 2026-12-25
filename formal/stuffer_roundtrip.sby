@@ -1,0 +1,26 @@
+# SymbiYosys specification for standalone bit-stuffer round-trip proof
+# Proves both USB (N=6, single-polarity) and CAN (N=5, both-polarity) modes.
+# Run:
+#   sby -f formal/stuffer_roundtrip.sby
+#   sby -f formal/stuffer_roundtrip.sby prove
+#   sby -f formal/stuffer_roundtrip.sby cover
+
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+prove: depth 12
+cover: mode cover
+cover: depth 20
+
+[engines]
+smtbmc z3
+
+[script]
+read -formal -sv stuffer_roundtrip.sv
+prep -top stuffer_roundtrip
+
+[files]
+formal/stuffer_roundtrip.sv
