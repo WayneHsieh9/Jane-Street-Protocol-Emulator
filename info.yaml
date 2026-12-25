@@ -20,7 +20,8 @@ project:
     - "cw_host_spi.sv"
     - "cw_front_end.sv"
     - "cw_crc_lfsr.sv"
-    - "cw_sm_core.sv"
+    - "cw_sm_exec.sv"
+    - "cw_sm_barrel.sv"
     - "tt_um_wayne_protocol_emulator.sv"
 
 pinout:

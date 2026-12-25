@@ -106,6 +106,20 @@ module cw_sm_barrel #(
   cw_pkg::sm_ctx_t ctx0_q, ctx1_q;
   logic [1:0]      slot_q;
   logic [1:0]      pend_step_q;
+  // Hold 1-cycle front-end RX valid pulses until the owning SM executes a slot
+  logic [1:0]      fe_rx_byte_pend_q;
+  logic [1:0]      fe_rx_bit_pend_q;
+
+  wire [7:0] fe_events0_eff = {
+    fe_events0[7:2],
+    fe_events0[1] | fe_rx_byte_pend_q[0],
+    fe_events0[0] | fe_rx_bit_pend_q[0]
+  };
+  wire [7:0] fe_events1_eff = {
+    fe_events1[7:2],
+    fe_events1[1] | fe_rx_byte_pend_q[1],
+    fe_events1[0] | fe_rx_bit_pend_q[1]
+  };
 
   assign pc_out0      = ctx0_q.pc;
   assign pc_out1      = ctx1_q.pc;
@@ -215,7 +229,7 @@ module cw_sm_barrel #(
     .irq_in           (irq_in),
     .irq_set          (ex_irq_set),
     .irq_clr          (ex_irq_clr),
-    .fe_events        (act_sm ? fe_events1        : fe_events0),
+    .fe_events        (act_sm ? fe_events1_eff    : fe_events0_eff),
     .fe_rx_data       (act_sm ? fe_rx_data1       : fe_rx_data0),
     .fe_tx_valid      (ex_fe_tx_valid),
     .fe_tx_data       (ex_fe_tx_data),
@@ -298,20 +312,31 @@ module cw_sm_barrel #(
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      ctx0_q      <= '0;
-      ctx1_q      <= '0;
-      slot_q      <= 2'd0;
-      pend_step_q <= 2'b00;
+      ctx0_q            <= '0;
+      ctx1_q            <= '0;
+      slot_q            <= 2'd0;
+      pend_step_q       <= 2'b00;
+      fe_rx_byte_pend_q <= 2'b00;
+      fe_rx_bit_pend_q  <= 2'b00;
     end else if (soft_rst) begin
-      ctx0_q      <= '0;
-      ctx0_q.pc   <= cfg0_jmp_base;
-      ctx1_q      <= '0;
-      ctx1_q.pc   <= cfg1_jmp_base;
-      slot_q      <= 2'd0;
-      pend_step_q <= 2'b00;
+      ctx0_q            <= '0;
+      ctx0_q.pc         <= cfg0_jmp_base;
+      ctx1_q            <= '0;
+      ctx1_q.pc         <= cfg1_jmp_base;
+      slot_q            <= 2'd0;
+      pend_step_q       <= 2'b00;
+      fe_rx_byte_pend_q <= 2'b00;
+      fe_rx_bit_pend_q  <= 2'b00;
     end else begin
       // Advance 4-slot TDM wheel every cycle
       slot_q <= slot_q + 2'd1;
+
+      // Latch 1-cycle FE RX pulses until the owning SM executes a cycle
+      // (clear takes priority on same-cycle observation to prevent double-read)
+      fe_rx_byte_pend_q[0] <= sel0 ? 1'b0 : (fe_events0[1] ? 1'b1 : fe_rx_byte_pend_q[0]);
+      fe_rx_byte_pend_q[1] <= sel1 ? 1'b0 : (fe_events1[1] ? 1'b1 : fe_rx_byte_pend_q[1]);
+      fe_rx_bit_pend_q[0]  <= sel0 ? 1'b0 : (fe_events0[0] ? 1'b1 : fe_rx_bit_pend_q[0]);
+      fe_rx_bit_pend_q[1]  <= sel1 ? 1'b0 : (fe_events1[0] ? 1'b1 : fe_rx_bit_pend_q[1]);
 
       // Track pending single-step pulses for halted SMs
       pend_step_q[0] <= (step_pulse && !en[0]) ? !sel0 : (sel0 ? 1'b0 : pend_step_q[0]);

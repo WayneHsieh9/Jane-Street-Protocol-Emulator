@@ -78,12 +78,14 @@ module tt_um_wayne_protocol_emulator (
   );
 
   // =========================================================================
-  // Shared IMEM (FF-first 64x16 instance, no reset to avoid routing/reset
-  // congestion; 7-bit SM/host buses kept intact for IHP CMOS5L SRAM drop-in)
+  // Shared IMEM (FF-first 64x16 instance, no reset; single active SM fetch
+  // port + host port ready for Phase B IHP CMOS5L 256x16 SRAM macro drop-in)
   // =========================================================================
-  logic [IMEM_ADDR_W-1:0] sm_imem_addr  [NUM_SM];
-  logic [INSTR_W-1:0]     sm_imem_rdata [NUM_SM];
+  logic [IMEM_ADDR_W-1:0] barrel_imem_addr;
+  logic [INSTR_W-1:0]     barrel_imem_rdata;
+  logic [7:0]             glb_slot_wheel_q; // [3:0] wheel_cfg, [7] auto_skip
 
+  logic [INSTR_W-1:0]     unused_sm1_rdata;
   cw_imem #(
     .DEPTH     (64),
     .ADDR_W    (6),
@@ -96,10 +98,10 @@ module tt_um_wayne_protocol_emulator (
     .host_addr  (host_imem_addr[5:0]),
     .host_wdata (host_imem_wdata),
     .host_rdata (host_imem_rdata),
-    .sm0_addr   (sm_imem_addr[0][5:0]),
-    .sm0_rdata  (sm_imem_rdata[0]),
-    .sm1_addr   (sm_imem_addr[1][5:0]),
-    .sm1_rdata  (sm_imem_rdata[1])
+    .sm0_addr   (barrel_imem_addr[5:0]),
+    .sm0_rdata  (barrel_imem_rdata),
+    .sm1_addr   (6'd0),
+    .sm1_rdata  (unused_sm1_rdata)
   );
 
   // =========================================================================
@@ -229,9 +231,10 @@ module tt_um_wayne_protocol_emulator (
   integer si;
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      glb_ctrl_q     <= 8'h00;
-      glb_irq_q      <= 8'h00;
-      glb_loop_map_q <= 8'h00;
+      glb_ctrl_q       <= 8'h00;
+      glb_irq_q        <= 8'h00;
+      glb_loop_map_q   <= 8'h00;
+      glb_slot_wheel_q <= 8'h8A; // auto_skip=1, wheel=[SM0, SM1, SM0, SM1]
       for (si = 0; si < NUM_SM; si = si + 1) begin
         cfg_clkdiv_q[si]       <= 16'd0;
         cfg_in_base_q[si]      <= 4'd0;
@@ -287,7 +290,8 @@ module tt_um_wayne_protocol_emulator (
         case (host_csr_addr)
           8'h00: glb_ctrl_q     <= host_csr_wdata & 8'h73; // mask self-clearing [3:2]
           8'h03: glb_irq_q      <= (glb_irq_q & ~host_csr_wdata) | sm_irq_set[0] | sm_irq_set[1];
-          8'h04: glb_loop_map_q <= host_csr_wdata;
+          8'h04: glb_loop_map_q   <= host_csr_wdata;
+          8'h09: glb_slot_wheel_q <= host_csr_wdata;
           default: begin
             if ((host_csr_addr[7:4] == 4'h2) || (host_csr_addr[7:4] == 4'h4)) begin
               logic idx;
@@ -356,6 +360,8 @@ module tt_um_wayne_protocol_emulator (
   // CSR Readback Mux
   // =========================================================================
   always_comb begin
+    logic idx;
+    idx            = 1'b0;
     host_csr_rdata = 8'h00;
     case (host_csr_addr)
       8'h00: host_csr_rdata = glb_ctrl_q;
@@ -373,10 +379,10 @@ module tt_um_wayne_protocol_emulator (
       8'h06: host_csr_rdata = {1'b0, sm_pc_out[1]};
       8'h07: host_csr_rdata = {1'b0, rx_count[0], 1'b0, tx_count[0]};
       8'h08: host_csr_rdata = {1'b0, rx_count[1], 1'b0, tx_count[1]};
+      8'h09: host_csr_rdata = glb_slot_wheel_q;
       default: begin
         if ((host_csr_addr[7:4] == 4'h2) || (host_csr_addr[7:4] == 4'h4)) begin
-          logic idx;
-          idx = host_csr_addr[6];
+          idx = host_csr_addr[6]; // 0x2x -> 0, 0x4x -> 1
           case (host_csr_addr[3:0])
             4'h0: host_csr_rdata = cfg_clkdiv_q[idx][7:0];
             4'h1: host_csr_rdata = cfg_clkdiv_q[idx][15:8];
@@ -525,6 +531,9 @@ module tt_um_wayne_protocol_emulator (
   // =========================================================================
   // 2x State Machines + FIFOs + Front-End Slices
   // =========================================================================
+  logic [7:0] sm_fe_rx_data_arr [NUM_SM];
+  logic       barrel_active_sm;
+
   genvar g;
   generate
     for (g = 0; g < NUM_SM; g = g + 1) begin : gen_sm
@@ -620,73 +629,77 @@ module tt_um_wayne_protocol_emulator (
       };
 
       wire [7:0] sm_fe_rx_mux = fe_rx_byte[g];
-
-      cw_sm_core #(
-        .IMEM_ADDR_W (IMEM_ADDR_W),
-        .INSTR_W     (INSTR_W)
-      ) u_sm (
-        .clk              (clk),
-        .rst_n            (rst_n),
-        .soft_rst         (soft_rst_pulse),
-        .en               (glb_ctrl_q[g] & emul_en_s),
-        .step_pulse       (step_pulse),
-        .imem_addr        (sm_imem_addr[g]),
-        .imem_rdata       (sm_imem_rdata[g]),
-        .cfg_clkdiv       (cfg_clkdiv_q[g]),
-        .cfg_in_base      (cfg_in_base_q[g]),
-        .cfg_out_base     (cfg_out_base_q[g]),
-        .cfg_set_base     (cfg_set_base_q[g]),
-        .cfg_sideset_base (cfg_sideset_base_q[g]),
-        .cfg_out_cnt_m1   (cfg_out_cnt_m1_q[g]),
-        .cfg_set_cnt_m1   (cfg_set_cnt_m1_q[g]),
-        .cfg_sideset_cnt  (cfg_sideset_cnt_q[g]),
-        .cfg_jmp_pin      (cfg_jmp_pin_q[g]),
-        .cfg_od_en        (cfg_od_en_q[g]),
-        .cfg_wrap_top     (cfg_wrap_top_q[g]),
-        .cfg_wrap_bot     (cfg_wrap_bot_q[g]),
-        .cfg_jmp_base     (cfg_jmp_base_q[g]),
-        .cfg_in_right     (cfg_in_right_q[g]),
-        .cfg_out_right    (cfg_out_right_q[g]),
-        .cfg_autopush     (cfg_autopush_q[g]),
-        .cfg_autopull     (cfg_autopull_q[g]),
-        .cfg_push_thresh  (cfg_push_thresh_q[g]),
-        .cfg_status_sel   (cfg_status_sel_q[g]),
-        .in_bus           (in_bus_sm[g]),
-        .pin_out_val      (sm_pin_out_val[g]),
-        .pin_out_we       (sm_pin_out_we[g]),
-        .pin_dir_val      (sm_pin_dir_val[g]),
-        .pin_dir_we       (sm_pin_dir_we[g]),
-        .pin_od_en        (sm_pin_od_en[g]),
-        .tx_fifo_rdata    (tx_rdata[g]),
-        .tx_fifo_empty    (tx_empty[g]),
-        .tx_fifo_pop      (sm_tx_pop[g]),
-        .rx_fifo_push     (sm_rx_push[g]),
-        .rx_fifo_wdata    (sm_rx_wdata[g]),
-        .rx_fifo_full     (rx_full[g]),
-        .irq_in           (glb_irq_q),
-        .irq_set          (sm_irq_set[g]),
-        .irq_clr          (sm_irq_clr[g]),
-        .fe_events        (fe_events[g]),
-        .fe_rx_data       (sm_fe_rx_mux),
-        .fe_tx_valid      (sm_fe_tx_valid[g]),
-        .fe_tx_data       (sm_fe_tx_data[g]),
-        .fe_tx_bit_we     (sm_fe_tx_bit_we[g]),
-        .fe_tx_bit_val    (sm_fe_tx_bit_v[g]),
-        .fe_flush         (sm_fe_flush[g]),
-        .fe_eop           (sm_fe_eop[g]),
-        .fe_clr_err       (sm_fe_clr_err[g]),
-        .crc_lo           (crc_result[15:0]),
-        .crc_wr           (sm_crc_wr[g]),
-        .crc_wdata        (sm_crc_wdata[g]),
-        .crc_rst          (sm_crc_rst[g]),
-        .jmp_base_we      (sm_jmp_base_we[g]),
-        .jmp_base_wdata   (sm_jmp_base_wd[g]),
-        .pc_out           (sm_pc_out[g]),
-        .running_out      (sm_running[g]),
-        .stalled_out      (sm_stalled[g])
-      );
+      assign sm_fe_rx_data_arr[g] = sm_fe_rx_mux;
     end
   endgenerate
+
+  cw_sm_barrel #(
+    .IMEM_ADDR_W (IMEM_ADDR_W),
+    .INSTR_W     (INSTR_W)
+  ) u_sm_barrel (
+    .clk               (clk),
+    .rst_n             (rst_n),
+    .soft_rst          (soft_rst_pulse),
+    .en                ({glb_ctrl_q[1] & emul_en_s, glb_ctrl_q[0] & emul_en_s}),
+    .step_pulse        (step_pulse),
+    .wheel_cfg         (glb_slot_wheel_q[3:0]),
+    .auto_skip         (glb_slot_wheel_q[7]),
+    .imem_addr         (barrel_imem_addr),
+    .imem_rdata        (barrel_imem_rdata),
+    .cfg0_clkdiv       (cfg_clkdiv_q[0]),       .cfg1_clkdiv       (cfg_clkdiv_q[1]),
+    .cfg0_in_base      (cfg_in_base_q[0]),      .cfg1_in_base      (cfg_in_base_q[1]),
+    .cfg0_out_base     (cfg_out_base_q[0]),     .cfg1_out_base     (cfg_out_base_q[1]),
+    .cfg0_set_base     (cfg_set_base_q[0]),     .cfg1_set_base     (cfg_set_base_q[1]),
+    .cfg0_sideset_base (cfg_sideset_base_q[0]), .cfg1_sideset_base (cfg_sideset_base_q[1]),
+    .cfg0_out_cnt_m1   (cfg_out_cnt_m1_q[0]),   .cfg1_out_cnt_m1   (cfg_out_cnt_m1_q[1]),
+    .cfg0_set_cnt_m1   (cfg_set_cnt_m1_q[0]),   .cfg1_set_cnt_m1   (cfg_set_cnt_m1_q[1]),
+    .cfg0_sideset_cnt  (cfg_sideset_cnt_q[0]),  .cfg1_sideset_cnt  (cfg_sideset_cnt_q[1]),
+    .cfg0_jmp_pin      (cfg_jmp_pin_q[0]),      .cfg1_jmp_pin      (cfg_jmp_pin_q[1]),
+    .cfg0_od_en        (cfg_od_en_q[0]),        .cfg1_od_en        (cfg_od_en_q[1]),
+    .cfg0_wrap_top     (cfg_wrap_top_q[0]),     .cfg1_wrap_top     (cfg_wrap_top_q[1]),
+    .cfg0_wrap_bot     (cfg_wrap_bot_q[0]),     .cfg1_wrap_bot     (cfg_wrap_bot_q[1]),
+    .cfg0_jmp_base     (cfg_jmp_base_q[0]),     .cfg1_jmp_base     (cfg_jmp_base_q[1]),
+    .cfg0_in_right     (cfg_in_right_q[0]),     .cfg1_in_right     (cfg_in_right_q[1]),
+    .cfg0_out_right    (cfg_out_right_q[0]),    .cfg1_out_right    (cfg_out_right_q[1]),
+    .cfg0_autopush     (cfg_autopush_q[0]),     .cfg1_autopush     (cfg_autopush_q[1]),
+    .cfg0_autopull     (cfg_autopull_q[0]),     .cfg1_autopull     (cfg_autopull_q[1]),
+    .cfg0_push_thresh  (cfg_push_thresh_q[0]),  .cfg1_push_thresh  (cfg_push_thresh_q[1]),
+    .cfg0_status_sel   (cfg_status_sel_q[0]),   .cfg1_status_sel   (cfg_status_sel_q[1]),
+    .in_bus0           (in_bus_sm[0]),          .in_bus1           (in_bus_sm[1]),
+    .pin_out_val0      (sm_pin_out_val[0]),     .pin_out_val1      (sm_pin_out_val[1]),
+    .pin_out_we0       (sm_pin_out_we[0]),      .pin_out_we1       (sm_pin_out_we[1]),
+    .pin_dir_val0      (sm_pin_dir_val[0]),     .pin_dir_val1      (sm_pin_dir_val[1]),
+    .pin_dir_we0       (sm_pin_dir_we[0]),      .pin_dir_we1       (sm_pin_dir_we[1]),
+    .pin_od_en0        (sm_pin_od_en[0]),       .pin_od_en1        (sm_pin_od_en[1]),
+    .tx_rdata0         (tx_rdata[0]),           .tx_rdata1         (tx_rdata[1]),
+    .tx_empty0         (tx_empty[0]),           .tx_empty1         (tx_empty[1]),
+    .tx_pop0           (sm_tx_pop[0]),          .tx_pop1           (sm_tx_pop[1]),
+    .rx_push0          (sm_rx_push[0]),         .rx_push1          (sm_rx_push[1]),
+    .rx_wdata0         (sm_rx_wdata[0]),        .rx_wdata1         (sm_rx_wdata[1]),
+    .rx_full0          (rx_full[0]),            .rx_full1          (rx_full[1]),
+    .irq_in            (glb_irq_q),
+    .irq_set0          (sm_irq_set[0]),         .irq_set1          (sm_irq_set[1]),
+    .irq_clr0          (sm_irq_clr[0]),         .irq_clr1          (sm_irq_clr[1]),
+    .fe_events0        (fe_events[0]),          .fe_events1        (fe_events[1]),
+    .fe_rx_data0       (sm_fe_rx_data_arr[0]),  .fe_rx_data1       (sm_fe_rx_data_arr[1]),
+    .fe_tx_valid0      (sm_fe_tx_valid[0]),     .fe_tx_valid1      (sm_fe_tx_valid[1]),
+    .fe_tx_data0       (sm_fe_tx_data[0]),      .fe_tx_data1       (sm_fe_tx_data[1]),
+    .fe_tx_bit_we0     (sm_fe_tx_bit_we[0]),    .fe_tx_bit_we1     (sm_fe_tx_bit_we[1]),
+    .fe_tx_bit_val0    (sm_fe_tx_bit_v[0]),     .fe_tx_bit_val1    (sm_fe_tx_bit_v[1]),
+    .fe_flush0         (sm_fe_flush[0]),        .fe_flush1         (sm_fe_flush[1]),
+    .fe_eop0           (sm_fe_eop[0]),          .fe_eop1           (sm_fe_eop[1]),
+    .fe_clr_err0       (sm_fe_clr_err[0]),      .fe_clr_err1       (sm_fe_clr_err[1]),
+    .crc_lo            (crc_result[15:0]),
+    .crc_wr0           (sm_crc_wr[0]),          .crc_wr1           (sm_crc_wr[1]),
+    .crc_wdata0        (sm_crc_wdata[0]),       .crc_wdata1        (sm_crc_wdata[1]),
+    .crc_rst0          (sm_crc_rst[0]),         .crc_rst1          (sm_crc_rst[1]),
+    .jmp_base_we0      (sm_jmp_base_we[0]),     .jmp_base_we1      (sm_jmp_base_we[1]),
+    .jmp_base_wd0      (sm_jmp_base_wd[0]),     .jmp_base_wd1      (sm_jmp_base_wd[1]),
+    .pc_out0           (sm_pc_out[0]),          .pc_out1           (sm_pc_out[1]),
+    .running_out0      (sm_running[0]),         .running_out1      (sm_running[1]),
+    .stalled_out0      (sm_stalled[0]),         .stalled_out1      (sm_stalled[1]),
+    .active_sm_out     (barrel_active_sm)
+  );
 
   // =========================================================================
   // Top-level Tiny Tapeout Pin Assignments
@@ -698,7 +711,8 @@ module tt_um_wayne_protocol_emulator (
 
   // Unused inputs / signals tie-off to prevent lint warnings
   wire _unused = &{ena, ui_in[3], host_csr_rd, host_ctrl_flags[7:5],
-                   host_imem_addr[6], sm_imem_addr[0][6], sm_imem_addr[1][6],
+                   host_imem_addr[6], barrel_imem_addr[6], unused_sm1_rdata,
+                   glb_slot_wheel_q[6:4], barrel_active_sm,
                    crc_result[31:16], crc_raw,
                    sm_stalled[0], sm_stalled[1],
                    fe_dpll_unlock[0], fe_dpll_unlock[1],
