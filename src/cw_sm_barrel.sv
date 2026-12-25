@@ -24,9 +24,11 @@ module cw_sm_barrel #(
   input  logic [3:0]             wheel_cfg,      // slot owner bit for slots 0..3
   input  logic                   auto_skip,      // yield idle/unready slot to other SM
 
-  // Single shared IMEM fetch port
-  output logic [IMEM_ADDR_W-1:0] imem_addr,
-  input  logic [INSTR_W-1:0]     imem_rdata,
+  // Dual combinational IMEM fetch ports (muxed AFTER read to hide arb latency)
+  output logic [IMEM_ADDR_W-1:0] imem_addr0,
+  input  logic [INSTR_W-1:0]     imem_rdata0,
+  output logic [IMEM_ADDR_W-1:0] imem_addr1,
+  input  logic [INSTR_W-1:0]     imem_rdata1,
 
   // Per-SM CSR config (SM0 = suffix 0, SM1 = suffix 1)
   input  logic [15:0]            cfg0_clkdiv,      cfg1_clkdiv,
@@ -170,8 +172,10 @@ module cw_sm_barrel #(
 
   assign active_sm_out = act_sm;
 
-  // Single shared IMEM fetch address (muxed to selected SM)
-  assign imem_addr = act_sm ? ctx1_q.pc : ctx0_q.pc;
+  // Parallel IMEM fetch addresses (both PCs read in parallel with arbitration)
+  assign imem_addr0 = ctx0_q.pc;
+  assign imem_addr1 = ctx1_q.pc;
+  wire [INSTR_W-1:0] imem_rdata_mux = act_sm ? imem_rdata1 : imem_rdata0;
 
   // -------------------------------------------------------------------------
   // Mux Inputs to Single Shared Execution Engine
@@ -199,7 +203,7 @@ module cw_sm_barrel #(
     .exec_valid       (exec_valid),
     .ctx_in           (ex_ctx_in),
     .ctx_out          (ex_ctx_out),
-    .imem_rdata       (imem_rdata),
+    .imem_rdata       (imem_rdata_mux),
     .cfg_in_base      (act_sm ? cfg1_in_base      : cfg0_in_base),
     .cfg_out_base     (act_sm ? cfg1_out_base     : cfg0_out_base),
     .cfg_set_base     (act_sm ? cfg1_set_base     : cfg0_set_base),

@@ -78,14 +78,13 @@ module tt_um_wayne_protocol_emulator (
   );
 
   // =========================================================================
-  // Shared IMEM (FF-first 64x16 instance, no reset; single active SM fetch
-  // port + host port ready for Phase B IHP CMOS5L 256x16 SRAM macro drop-in)
+  // Shared IMEM (FF-first 64x16 instance, no reset; dual read ports let
+  // SM0/SM1 fetch in parallel with barrel arbitration to cut critical path)
   // =========================================================================
-  logic [IMEM_ADDR_W-1:0] barrel_imem_addr;
-  logic [INSTR_W-1:0]     barrel_imem_rdata;
+  logic [IMEM_ADDR_W-1:0] barrel_imem_addr0, barrel_imem_addr1;
+  logic [INSTR_W-1:0]     barrel_imem_rdata0, barrel_imem_rdata1;
   logic [7:0]             glb_slot_wheel_q; // [3:0] wheel_cfg, [7] auto_skip
 
-  logic [INSTR_W-1:0]     unused_sm1_rdata;
   cw_imem #(
     .DEPTH     (64),
     .ADDR_W    (6),
@@ -98,10 +97,10 @@ module tt_um_wayne_protocol_emulator (
     .host_addr  (host_imem_addr[5:0]),
     .host_wdata (host_imem_wdata),
     .host_rdata (host_imem_rdata),
-    .sm0_addr   (barrel_imem_addr[5:0]),
-    .sm0_rdata  (barrel_imem_rdata),
-    .sm1_addr   (6'd0),
-    .sm1_rdata  (unused_sm1_rdata)
+    .sm0_addr   (barrel_imem_addr0[5:0]),
+    .sm0_rdata  (barrel_imem_rdata0),
+    .sm1_addr   (barrel_imem_addr1[5:0]),
+    .sm1_rdata  (barrel_imem_rdata1)
   );
 
   // =========================================================================
@@ -657,8 +656,10 @@ module tt_um_wayne_protocol_emulator (
     .step_pulse        (step_pulse),
     .wheel_cfg         (glb_slot_wheel_q[3:0]),
     .auto_skip         (glb_slot_wheel_q[7]),
-    .imem_addr         (barrel_imem_addr),
-    .imem_rdata        (barrel_imem_rdata),
+    .imem_addr0        (barrel_imem_addr0),
+    .imem_rdata0       (barrel_imem_rdata0),
+    .imem_addr1        (barrel_imem_addr1),
+    .imem_rdata1       (barrel_imem_rdata1),
     .cfg0_clkdiv       (cfg_clkdiv_q[0]),       .cfg1_clkdiv       (cfg_clkdiv_q[1]),
     .cfg0_in_base      (cfg_in_base_q[0]),      .cfg1_in_base      (cfg_in_base_q[1]),
     .cfg0_out_base     (cfg_out_base_q[0]),     .cfg1_out_base     (cfg_out_base_q[1]),
@@ -724,7 +725,7 @@ module tt_um_wayne_protocol_emulator (
 
   // Unused inputs / signals tie-off to prevent lint warnings
   wire _unused = &{ena, ui_in[3], host_csr_rd, host_ctrl_flags[7:5],
-                   host_imem_addr[6], barrel_imem_addr[6], unused_sm1_rdata,
+                   host_imem_addr[6], barrel_imem_addr0[6], barrel_imem_addr1[6],
                    glb_slot_wheel_q[6:4], barrel_active_sm,
                    crc_result[31:16], crc_raw,
                    sm_stalled[0], sm_stalled[1],
