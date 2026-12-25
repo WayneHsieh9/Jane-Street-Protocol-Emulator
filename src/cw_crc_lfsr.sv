@@ -47,30 +47,17 @@ module cw_crc_lfsr (
   // Unused lower (32 - width) bits are always kept at 0.
   logic [31:0] state_msb;
 
-  // Effective width clamped to 1..32 and corresponding alignment shift (0..31)
-  logic [5:0]  width_eff;
-  logic [4:0]  shift_amt;
-  logic [31:0] width_mask;
-  logic [31:0] poly_msb;
-  logic [31:0] init_msb;
-
-  always_comb begin
-    if ((cfg_width == 6'd0) || (cfg_width > 6'd32)) begin
-      width_eff = 6'd32;
-    end else begin
-      width_eff = cfg_width;
-    end
-
-    shift_amt  = 5'(6'd32 - width_eff);
-    width_mask = (width_eff == 6'd32) ? 32'hFFFF_FFFF : ((32'h0000_0001 << width_eff[4:0]) - 32'd1);
-    poly_msb   = poly_reg << shift_amt;
-    init_msb   = init_reg << shift_amt;
-  end
-
-  // New width alignment when host writes CFG register
+  // Effective width clamped to 1..32 and pre-aligned static CSR derivatives
+  // (registered on config writes to keep the 8-bit CRC path short).
   logic [5:0]  wr_width_eff;
   logic [4:0]  wr_shift_amt;
+  logic [31:0] wr_width_mask;
   logic [31:0] wr_init_msb;
+  logic [5:0]  width_eff_q;
+  logic [4:0]  shift_amt_q;
+  logic [31:0] width_mask_q;
+  logic [31:0] poly_msb_q;
+  logic [31:0] init_msb_q;
 
   always_comb begin
     if ((reg_wdata[5:0] == 6'd0) || (reg_wdata[5:0] > 6'd32)) begin
@@ -78,8 +65,10 @@ module cw_crc_lfsr (
     end else begin
       wr_width_eff = reg_wdata[5:0];
     end
-    wr_shift_amt = 5'(6'd32 - wr_width_eff);
-    wr_init_msb  = init_reg << wr_shift_amt;
+    wr_shift_amt  = 5'(6'd32 - wr_width_eff);
+    wr_width_mask = (wr_width_eff == 6'd32) ? 32'hFFFF_FFFF
+                                            : ((32'h0000_0001 << wr_width_eff[4:0]) - 32'd1);
+    wr_init_msb   = init_reg << wr_shift_amt;
   end
 
   // Full 32-bit reversal: for an MSB-aligned width-bit value, bitrev32
@@ -120,13 +109,13 @@ module cw_crc_lfsr (
     for (k = 0; k < 8; k = k + 1) begin
       byte_step_state = crc_step1(
         byte_step_state,
-        poly_msb,
+        poly_msb_q,
         cfg_ref_in ? din_byte[k] : din_byte[7 - k],
         cfg_lfsr_mode
       );
     end
 
-    bit_step_state = crc_step1(state_msb, poly_msb, sm_bit, cfg_lfsr_mode);
+    bit_step_state = crc_step1(state_msb, poly_msb_q, sm_bit, cfg_lfsr_mode);
   end
 
   // Combinational finalized CRC and raw LSB-aligned state readback
@@ -134,10 +123,10 @@ module cw_crc_lfsr (
   logic [31:0] state_out_pre;
 
   always_comb begin
-    state_aligned = state_msb >> shift_amt;
+    state_aligned = state_msb >> shift_amt_q;
     state_out_pre = cfg_ref_out ? bitrev32(state_msb) : state_aligned;
     crc_raw       = state_aligned;
-    crc_result    = (state_out_pre ^ xorout_reg ^ fault_mask_reg) & width_mask;
+    crc_result    = (state_out_pre ^ xorout_reg ^ fault_mask_reg) & width_mask_q;
   end
 
   // Host register readback mux
@@ -167,18 +156,34 @@ module cw_crc_lfsr (
       cfg_lfsr_mode  <= 1'b0;
       fault_mask_reg <= 32'd0;
       state_msb      <= 32'd0;
+      width_eff_q    <= 6'd32;
+      shift_amt_q    <= 5'd0;
+      width_mask_q   <= 32'hFFFF_FFFF;
+      poly_msb_q     <= 32'd0;
+      init_msb_q     <= 32'd0;
     end else begin
-      // Register writes
+      // Register writes (keep pre-aligned derivatives synchronized)
       if (reg_wr) begin
         case (reg_addr)
-          REG_POLY:       poly_reg       <= reg_wdata;
-          REG_INIT:       init_reg       <= reg_wdata;
+          REG_POLY: begin
+            poly_reg   <= reg_wdata;
+            poly_msb_q <= reg_wdata << shift_amt_q;
+          end
+          REG_INIT: begin
+            init_reg   <= reg_wdata;
+            init_msb_q <= reg_wdata << shift_amt_q;
+          end
           REG_XOROUT:     xorout_reg     <= reg_wdata;
           REG_CFG: begin
             cfg_width     <= reg_wdata[5:0];
             cfg_ref_in    <= reg_wdata[6];
             cfg_ref_out   <= reg_wdata[7];
             cfg_lfsr_mode <= reg_wdata[8];
+            width_eff_q   <= wr_width_eff;
+            shift_amt_q   <= wr_shift_amt;
+            width_mask_q  <= wr_width_mask;
+            poly_msb_q    <= poly_reg << wr_shift_amt;
+            init_msb_q    <= init_reg << wr_shift_amt;
           end
           REG_FAULT_MASK: fault_mask_reg <= reg_wdata;
           default: ;
@@ -194,15 +199,15 @@ module cw_crc_lfsr (
       // 5. Direct SM single-bit feed (OUT CRC, 1)
       if (sm_rst) begin
         if (reg_wr && (reg_addr == REG_INIT)) begin
-          state_msb <= reg_wdata << shift_amt;
+          state_msb <= reg_wdata << shift_amt_q;
         end else if (reg_wr && (reg_addr == REG_CFG)) begin
           state_msb <= wr_init_msb;
         end else begin
-          state_msb <= init_msb;
+          state_msb <= init_msb_q;
         end
       end else if (reg_wr && (reg_addr == REG_INIT)) begin
-        state_msb <= reg_wdata << shift_amt;
-      end else if (reg_wr && (reg_addr == REG_CFG) && (wr_width_eff != width_eff)) begin
+        state_msb <= reg_wdata << shift_amt_q;
+      end else if (reg_wr && (reg_addr == REG_CFG) && (wr_width_eff != width_eff_q)) begin
         state_msb <= wr_init_msb;
       end else if (reg_wr && (reg_addr == REG_DATA_IN)) begin
         state_msb <= byte_step_state;
