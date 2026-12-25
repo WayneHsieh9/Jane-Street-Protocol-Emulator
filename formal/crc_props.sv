@@ -1,17 +1,13 @@
 // SymbiYosys formal verification wrapper for cw_crc_lfsr (src/cw_crc_lfsr.sv)
 // SPDX-License-Identifier: Apache-2.0
 //
-// Properties verified:
+// Properties verified (bounded smoke/regression; see split specs for deep proofs):
 //   1. Reset state: crc_raw == 0, crc_result == 0, default width == 32
 //   2. Golden GF(2) state/result equivalence across CSR writes, sm_rst, DATA_IN, sm_bit
-//   3. Single-bit vs byte-feed equivalence (8x bit steps == 1x byte step)
-//   4. FAULT_MASK XOR linearity: flipping fault_mask XORs result without mutating raw state
-//   5. Read-only register writes (RESULT 0x06, RAW_STATE 0x07) ignored
-//   6. Verified USB 2.0 CRC-5 vectors (width=5, poly=0x05, init=0x1F, xorout=0x1F, ref=1):
-//        11'h000 -> 5'h02
-//        11'h710 -> 5'h05
-//        11'h100 -> 5'h07
-//        11'h7FF -> 5'h08
+//   3. FAULT_MASK XOR linearity: flipping fault_mask XORs result without mutating raw state
+//   4. Read-only register writes (RESULT 0x06, RAW_STATE 0x07) ignored
+// (Universal 8x bit vs byte-feed equivalence is in crc_byte_equiv.sby;
+//  RTL-driven USB 2.0 CRC-5 vectors are in crc_usb5.sby.)
 `default_nettype none
 
 module cw_crc_formal (
@@ -55,13 +51,15 @@ module cw_crc_formal (
 
   function automatic [31:0] ref_bits(input [31:0] val, input [5:0] width);
     integer k;
+    reg [31:0] rev;
+    reg [31:0] m;
     begin
-      ref_bits = 32'd0;
+      m = crc_width_mask(width);
+      rev = 32'd0;
       for (k = 0; k < 32; k = k + 1) begin
-        if (k < width) begin
-          ref_bits[width - 1 - k] = val[k];
-        end
+        rev[31 - k] = val[k] & m[k];
       end
+      ref_bits = rev >> (6'd32 - width);
     end
   endfunction
 
@@ -200,30 +198,9 @@ module cw_crc_formal (
   wire [31:0] res_no_flt  = ((sh_ref_out ? ref_bits(sh_state, width_e) : sh_state) ^ sh_xorout) & mask_w;
   wire [31:0] expected_rs = (res_no_flt ^ sh_fault_mask) & mask_w;
 
-  // Symbolic byte for 8x single-bit vs 1x byte-feed equivalence
-  wire [7:0]  eq_byte = $anyconst;
-  wire [31:0] s0 = sh_state;
-  wire [31:0] s1 = crc_step_bit(s0, sh_ref_in ? eq_byte[0] : eq_byte[7], width_e, sh_poly, sh_lfsr_mode);
-  wire [31:0] s2 = crc_step_bit(s1, sh_ref_in ? eq_byte[1] : eq_byte[6], width_e, sh_poly, sh_lfsr_mode);
-  wire [31:0] s3 = crc_step_bit(s2, sh_ref_in ? eq_byte[2] : eq_byte[5], width_e, sh_poly, sh_lfsr_mode);
-  wire [31:0] s4 = crc_step_bit(s3, sh_ref_in ? eq_byte[3] : eq_byte[4], width_e, sh_poly, sh_lfsr_mode);
-  wire [31:0] s5 = crc_step_bit(s4, sh_ref_in ? eq_byte[4] : eq_byte[3], width_e, sh_poly, sh_lfsr_mode);
-  wire [31:0] s6 = crc_step_bit(s5, sh_ref_in ? eq_byte[5] : eq_byte[2], width_e, sh_poly, sh_lfsr_mode);
-  wire [31:0] s7 = crc_step_bit(s6, sh_ref_in ? eq_byte[6] : eq_byte[1], width_e, sh_poly, sh_lfsr_mode);
-  wire [31:0] s8 = crc_step_bit(s7, sh_ref_in ? eq_byte[7] : eq_byte[0], width_e, sh_poly, sh_lfsr_mode);
-
-  // Known USB 2.0 CRC-5 reference check helper
-  function automatic [4:0] usb_crc5_ref(input [10:0] token11);
-    integer k;
-    reg [31:0] s;
-    begin
-      s = 32'h1F;
-      for (k = 0; k < 11; k = k + 1) begin
-        s = crc_step_bit(s, token11[k], 6'd5, 32'h05, 1'b0);
-      end
-      usb_crc5_ref = ref_bits(s, 6'd5) ^ 5'h1F;
-    end
-  endfunction
+  // Note: full universal 8x single-bit vs byte-feed equivalence and RTL-driven
+  // USB 2.0 CRC-5 vectors are proved in formal/crc_byte_equiv.sby and
+  // formal/crc_usb5.sby respectively to avoid redundant per-cycle unrolling here.
 
   always @(posedge clk) begin
     if (f_past_valid && !$past(rst_n)) begin
@@ -243,29 +220,20 @@ module cw_crc_formal (
         assert (reg_rdata == crc_raw);
       end
 
-      // 3. Single-bit vs byte-feed equivalence
-      assert (s8 == crc_step_byte(sh_state, eq_byte, width_e, sh_poly, sh_ref_in, sh_lfsr_mode));
-
-      // 4. FAULT_MASK XOR linearity (changing fault_mask leaves crc_raw untouched)
+      // 3. FAULT_MASK XOR linearity (changing fault_mask leaves crc_raw untouched)
       if (f_past_valid && $past(rst_n) && $past(reg_wr) && ($past(reg_addr) == REG_FAULT_MASK) &&
           !$past(sm_rst) && !$past(sm_bit_valid)) begin
         assert (crc_raw == $past(crc_raw));
         assert ((crc_result ^ $past(crc_result)) == (($past(reg_wdata) ^ $past(sh_fault_mask)) & mask_w));
       end
 
-      // 5. Read-only register writes ignored
+      // 4. Read-only register writes ignored
       if (f_past_valid && $past(rst_n) && $past(reg_wr) &&
           (($past(reg_addr) == REG_RESULT) || ($past(reg_addr) == REG_RAW_STATE)) &&
           !$past(sm_rst) && !$past(sm_bit_valid)) begin
         assert (crc_raw == $past(crc_raw));
         assert (crc_result == $past(crc_result));
       end
-
-      // 6. Verified USB 2.0 CRC-5 token vectors
-      assert (usb_crc5_ref(11'h000) == 5'h02);
-      assert (usb_crc5_ref(11'h710) == 5'h05);
-      assert (usb_crc5_ref(11'h100) == 5'h07);
-      assert (usb_crc5_ref(11'h7FF) == 5'h08);
 
       // Reachability covers
       cover (sh_fault_mask != 32'd0 && crc_raw != 32'd0);
