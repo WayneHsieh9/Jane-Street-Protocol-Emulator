@@ -705,15 +705,10 @@ async def test_eth_10baset_fe_loopback(dut):
     .program eth_tx_loop
     .sideset 0
         CTRL FE_FLUSH
-        PULL BLOCK              ; byte 0: count N
-        OUT Y, 8
-    byte_loop:
-        JMP !Y done
-        PULL BLOCK
+        PULL BLOCK              ; wait for first frame byte
     bit_loop:
-        OUT FE_TX, 1
+        OUT FE_TX, 1            ; autopull=1 reloads next byte seamlessly on bit 8!
         JMP !OSRE bit_loop
-        JMP Y-- byte_loop
     done:
         JMP done
     """
@@ -734,10 +729,11 @@ async def test_eth_10baset_fe_loopback(dut):
     rx_prog = assemble(eth_rx_asm)
     await host.write_imem(32, rx_prog.words)
 
-    # SM0 TX: Manchester(2), diff_en=1, period=0x0060 (6.0 cyc/bit, 3 cyc/half-bit)
+    # SM0 TX: Manchester(2), diff_en=1, autopull=1, period=0x0060 (6.0 cyc/bit, 3 cyc/half-bit)
     await host.load_sm_config(0, {
         "clkdiv": 0,
         "out_right": 1,
+        "autopull": 1,
         "wrap_bot": tx_prog.wrap_bot,
         "wrap_top": tx_prog.wrap_top,
         "jmp_base": 0,
@@ -807,9 +803,9 @@ async def test_eth_10baset_fe_loopback(dut):
     wire_task = cocotb.start_soon(wire_loop())
 
     # Ethernet Preamble (0x55) + SFD (0xD5) + 1 data byte (0xA3)
-    # Note: keep <= 3 bytes in TX FIFO (depth 4 minus length byte!)
+    # With autopull=1, no length byte is needed — all 3 bytes stream seamlessly!
     frame = [0x55, 0xD5, 0xA3]
-    await host.push_tx(0, [len(frame)] + frame)
+    await host.push_tx(0, frame)
     await host.ctrl(0x03)
 
     got = await wait_rx_bytes(host, 1, len(frame), timeout_cycles=5000)

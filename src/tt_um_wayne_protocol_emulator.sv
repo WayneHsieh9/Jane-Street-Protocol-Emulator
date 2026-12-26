@@ -79,13 +79,12 @@ module tt_um_wayne_protocol_emulator (
 
   // =========================================================================
   // Shared IMEM (FF-first 64x16 instance, no reset; single active SM fetch
-  // port + host port ready for Phase B IHP CMOS5L 256x16 SRAM macro drop-in)
+  // port registered into ir_q for 2-stage Fetch/Execute & SRAM macro readiness)
   // =========================================================================
   logic [IMEM_ADDR_W-1:0] barrel_imem_addr;
-  logic [INSTR_W-1:0]     barrel_imem_rdata;
+  logic [INSTR_W-1:0]     barrel_imem_rdata, unused_sm1_rdata;
   logic [7:0]             glb_slot_wheel_q; // [3:0] wheel_cfg, [7] auto_skip
 
-  logic [INSTR_W-1:0]     unused_sm1_rdata;
   cw_imem #(
     .DEPTH     (64),
     .ADDR_W    (6),
@@ -149,20 +148,39 @@ module tt_um_wayne_protocol_emulator (
   logic [3:0]  cfg_fe_in_pin_q    [NUM_SM];
   logic [3:0]  cfg_status_sel_q   [NUM_SM];
 
-  // Control pulses from CTRL opcode or GLB_CTRL write
-  assign soft_rst_pulse = (host_ctrl_wr && host_ctrl_flags[3]) ||
-                          (host_csr_wr && (host_csr_addr == 8'h00) && host_csr_wdata[3]);
-  assign step_pulse     = (host_ctrl_wr && host_ctrl_flags[2]) ||
-                          (host_csr_wr && (host_csr_addr == 8'h00) && host_csr_wdata[2]);
-  assign irq_clear_all  = (host_ctrl_wr && host_ctrl_flags[4]);
+  // Control pulses from CTRL opcode or GLB_CTRL write (registered to break
+  // u_host_spi -> u_sm_barrel / FIFO / FE / pin-matrix critical paths)
+  wire soft_rst_d      = (host_ctrl_wr && host_ctrl_flags[3]) ||
+                         (host_csr_wr && (host_csr_addr == 8'h00) && host_csr_wdata[3]);
+  wire step_pulse_d    = (host_ctrl_wr && host_ctrl_flags[2]) ||
+                         (host_csr_wr && (host_csr_addr == 8'h00) && host_csr_wdata[2]);
+  wire irq_clear_all_d = (host_ctrl_wr && host_ctrl_flags[4]);
 
-  // Synchronize external emul_en input
-  logic [1:0] emul_en_sync_q;
   always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) emul_en_sync_q <= 2'b00;
-    else        emul_en_sync_q <= {emul_en_sync_q[0], ui_in[4]};
+    if (!rst_n) begin
+      soft_rst_pulse <= 1'b0;
+      step_pulse     <= 1'b0;
+      irq_clear_all  <= 1'b0;
+    end else begin
+      soft_rst_pulse <= soft_rst_d;
+      step_pulse     <= step_pulse_d;
+      irq_clear_all  <= irq_clear_all_d;
+    end
   end
-  wire emul_en_s = emul_en_sync_q[1];
+
+  // Synchronize external emul_en input and pre-register per-SM run enables
+  logic [1:0] emul_en_sync_q;
+  logic [1:0] sm_en_q;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      emul_en_sync_q <= 2'b00;
+      sm_en_q        <= 2'b00;
+    end else begin
+      emul_en_sync_q <= {emul_en_sync_q[0], ui_in[4]};
+      sm_en_q        <= {glb_ctrl_q[1] & emul_en_sync_q[1],
+                         glb_ctrl_q[0] & emul_en_sync_q[1]};
+    end
+  end
 
   // Signals from SMs, FIFOs, and front-end slices
   logic [IMEM_ADDR_W-1:0] sm_pc_out      [NUM_SM];
@@ -640,7 +658,7 @@ module tt_um_wayne_protocol_emulator (
     .clk               (clk),
     .rst_n             (rst_n),
     .soft_rst          (soft_rst_pulse),
-    .en                ({glb_ctrl_q[1] & emul_en_s, glb_ctrl_q[0] & emul_en_s}),
+    .en                (sm_en_q),
     .step_pulse        (step_pulse),
     .wheel_cfg         (glb_slot_wheel_q[3:0]),
     .auto_skip         (glb_slot_wheel_q[7]),
