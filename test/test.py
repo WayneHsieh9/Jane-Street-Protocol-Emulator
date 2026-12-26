@@ -509,21 +509,26 @@ async def test_ws2812b_tx(dut):
     pulses_h = []
     pulses_l = []
 
-    async def capture_pulses():
+    async def capture_pulses(max_cycles: int = 5000):
+        waited = 0
         # Wait for first rising edge
         while ((int(dut.uo_out.value) >> 1) & 1) == 0:
             await ClockCycles(dut.clk, 1)
+            waited += 1
+            assert waited < max_cycles, "Timeout waiting for WS2812B first rising edge"
         for bit_idx in range(8):
             h = 0
             while ((int(dut.uo_out.value) >> 1) & 1) == 1:
                 h += 1
                 await ClockCycles(dut.clk, 1)
+                assert h < max_cycles, f"Timeout waiting for WS2812B falling edge on bit {bit_idx}"
             pulses_h.append(h)
             if bit_idx < 7:
                 l = 0
                 while ((int(dut.uo_out.value) >> 1) & 1) == 0:
                     l += 1
                     await ClockCycles(dut.clk, 1)
+                    assert l < max_cycles, f"Timeout waiting for WS2812B rising edge on bit {bit_idx}"
                 pulses_l.append(l)
 
     cap_task = cocotb.start_soon(capture_pulses())
@@ -826,4 +831,75 @@ async def test_eth_10baset_fe_loopback(dut):
     dut._log.info(
         f"PASS: 10BASE-T (10 Mbps, Manchester 3/6 cyc edges + DPLL) rx={[hex(x) for x in got]}, "
         f"runs={set(halfbit_runs)}!"
+    )
+
+
+@cocotb.test()
+async def test_fe_single_ended_tx(dut):
+    """Regression test: single-ended FE TX (diff_en=0, od_en=0) must drive fe_out_dp, not fe_out_val."""
+    host = await reset_and_init(dut)
+
+    fe_se_asm = """
+    .program fe_se_tx
+    .sideset 0
+        CTRL FE_FLUSH
+        PULL BLOCK
+    bit_loop:
+        OUT FE_TX, 1
+        JMP !OSRE bit_loop
+    done:
+        JMP done
+    """
+    prog = assemble(fe_se_asm)
+    await host.write_imem(0, prog.words)
+
+    await host.load_sm_config(0, {
+        "clkdiv": 0,
+        "out_right": 1,
+        "wrap_bot": prog.wrap_bot,
+        "wrap_top": prog.wrap_top,
+        "jmp_base": 0,
+        "codec_mode": 0,        # RAW
+        "diff_en": 0,           # single-ended!
+        "od_en": 0,
+        "fe_tx_en": 1,
+        "fe_rx_en": 0,
+        "dpll_en": 0,
+        "stuff_n": 0,
+        "fe_period_q8_4": 0x00A0,  # 10.0 cyc/bit
+        "fe_out_pin": 9,        # uo_out[1]
+    })
+
+    # Verify TX byte 0x55 toggles uo_out[1] both LOW and HIGH (old bug stuck HIGH at fe_out_val=1)
+    seen_low = 0
+    seen_high = 0
+    transitions = 0
+    stop_mon = False
+
+    async def monitor_pin():
+        nonlocal seen_low, seen_high, transitions
+        prev = (int(dut.uo_out.value) >> 1) & 1
+        while not stop_mon:
+            cur = (int(dut.uo_out.value) >> 1) & 1
+            if cur == 0:
+                seen_low += 1
+            else:
+                seen_high += 1
+            if cur != prev:
+                transitions += 1
+                prev = cur
+            await ClockCycles(dut.clk, 1)
+
+    await host.push_tx(0, [0x55])  # LSB-first: 1,0,1,0,1,0,1,0
+    mon_task = cocotb.start_soon(monitor_pin())
+    await host.ctrl(0x01)
+    await ClockCycles(dut.clk, 200)
+    stop_mon = True
+    await mon_task
+
+    assert seen_low >= 30, f"Single-ended FE TX never drove LOW (seen_low={seen_low}, seen_high={seen_high})"
+    assert seen_high >= 30, f"Single-ended FE TX never drove HIGH (seen_low={seen_low}, seen_high={seen_high})"
+    assert transitions >= 6, f"Single-ended FE TX expected >=6 transitions for 0x55, got {transitions}"
+    dut._log.info(
+        f"PASS: Single-ended FE TX drove uo_out[1] cleanly (low={seen_low}, high={seen_high}, edges={transitions})!"
     )
