@@ -1336,3 +1336,114 @@ async def test_audit_ts_cnt_tdm_wait(dut):
     got = await wait_rx_bytes(host, 0, 1, timeout_cycles=400)
     assert got[0] >= 30, f"M3 FAIL: ts_cnt stalled during TDM wait! got={got[0]} (expected ~34)"
     dut._log.info(f"PASS: M3 ts_cnt ticked during TDM wait (delta={got[0]} real cycles for 17 SM0 instrs)!")
+
+
+@cocotb.test()
+async def test_audit_manch_skew_reject(dut):
+    """Regression (post-merge): 1-cycle D+/D- skew on Manchester start edge emits no phantom bit."""
+    host = await reset_and_init(dut)
+
+    rx_asm = """
+    .program manch_skew_rx
+    .sideset 0
+        WAIT 1 FE RX_BYTE
+        IN FE_RX, 8
+        PUSH BLOCK
+    done:
+        JMP done
+    """
+    prx = assemble(rx_asm)
+    await host.write_imem(0, prx.words)
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "in_right": 0,
+        "wrap_bot": prx.wrap_bot, "wrap_top": prx.wrap_top, "jmp_base": 0,
+        "codec_mode": 2, "diff_en": 1, "fe_tx_en": 0, "fe_rx_en": 1,
+        "dpll_en": 1, "dpll_gain": 2,
+        "stuff_n": 2, "stuff_pol": 0,
+        "fe_period_q8_4": 0x0080,  # 8 cyc/bit = 4 cyc/half-bit
+        "fe_in_pin": 2,            # D+=uio[2], D-=uio[3]
+    })
+
+    # Idle J: D+=1, D-=0
+    dut.uio_in.value = 0x04
+    await ClockCycles(dut.clk, 4)
+    await host.ctrl(0x08)
+    await host.ctrl(0x01)
+
+    # LSB-first data = [1, 0, 0, 1, 0, 1, 0, 1] -> 0xA9 (with stuff '1' after '0','0').
+    # Inject a 1-cycle {D+, D-} = {0, 0} skew on the very first transition (leading edge of '1').
+    wire_bits = [1, 0, 0, 1, 1, 0, 1, 0, 1]
+    for idx, b in enumerate(wire_bits):
+        h0, h1 = (0, 1) if b else (1, 0)
+        if idx == 0:
+            dut.uio_in.value = 0x00  # 1-cycle D+/D- skew bounce
+            await ClockCycles(dut.clk, 1)
+            dut.uio_in.value = 0x04 if h0 else 0x08
+            await ClockCycles(dut.clk, 3)
+        else:
+            dut.uio_in.value = 0x04 if h0 else 0x08
+            await ClockCycles(dut.clk, 4)
+        dut.uio_in.value = 0x04 if h1 else 0x08
+        await ClockCycles(dut.clk, 4)
+    dut.uio_in.value = 0x04
+
+    got = await wait_rx_bytes(host, 0, 1, timeout_cycles=400)
+    csr02 = await host.read_csr(0x02)
+    stuff_err0 = (csr02 >> 2) & 1
+    assert got == [0xA9], f"Manchester skew FAIL: got {[hex(x) for x in got]}, expected [0xa9]"
+    assert stuff_err0 == 0, f"Manchester skew FAIL: spurious stuff_err (CSR 0x02={hex(csr02)})"
+    dut._log.info("PASS: Manchester 1-cycle D+/D- start skew rejected (rx=0xa9, stuff_err=0)!")
+
+
+@cocotb.test()
+async def test_audit_clr_err_clears_fe_pend(dut):
+    """Regression (post-merge): CTRL CLR_ERR clears stale latched FE event pulses."""
+    host = await reset_and_init(dut)
+
+    # SM0: burn delay while byte 0 (0x54) finishes and latches fe_rx_byte_pend_q,
+    # then issue CTRL CLR_ERR, then WAIT 1 FE RX_BYTE and push it.
+    # Because CLR_ERR discarded the stale latch, SM0 must capture byte 1 (0xC2), not 0x54!
+    sm0_asm = """
+    .program clr_err_pend
+    .sideset 0
+        SET X, 0 [20]
+        CTRL CLR_ERR
+        WAIT 1 FE RX_BYTE
+        IN FE_RX, 8
+        PUSH BLOCK
+    done:
+        JMP done
+    """
+    p0 = assemble(sm0_asm)
+    await host.write_imem(0, p0.words)
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "in_right": 0,
+        "wrap_bot": p0.wrap_bot, "wrap_top": p0.wrap_top, "jmp_base": 0,
+        "codec_mode": 0, "diff_en": 0, "fe_tx_en": 0, "fe_rx_en": 1,
+        "dpll_en": 0, "stuff_n": 0,
+        "fe_period_q8_4": 0x0040,  # 4 cyc/bit (byte = 32 cyc)
+        "fe_in_pin": 2,
+    })
+
+    dut.uio_in.value = 0x04  # idle high on uio[2]
+    await ClockCycles(dut.clk, 4)
+    await host.ctrl(0x08)
+    await host.ctrl(0x01)
+
+    # Byte 0 (0x54, LSB=0): completes while SM0 is in SET delay (~32 cyc < ~42 cyc).
+    for i in range(8):
+        dut.uio_in.value = (((0x54 >> i) & 1) << 2)
+        await ClockCycles(dut.clk, 4)
+    # Wait past CTRL CLR_ERR execution with line idle high
+    dut.uio_in.value = 0x04
+    await ClockCycles(dut.clk, 40)
+
+    # Byte 1 (0xC2, LSB=0): sent after CTRL CLR_ERR; must be the byte captured!
+    for i in range(8):
+        dut.uio_in.value = (((0xC2 >> i) & 1) << 2)
+        await ClockCycles(dut.clk, 4)
+    dut.uio_in.value = 0x04
+
+    got = await wait_rx_bytes(host, 0, 1, timeout_cycles=400)
+    assert got == [0xC2], f"CLR_ERR pend clear FAIL: got {[hex(x) for x in got]}, expected [0xc2] (stale 0x54 leaked!)"
+    dut._log.info("PASS: CTRL CLR_ERR cleared stale fe_rx_byte_pend_q (captured new byte 0xc2)!")
