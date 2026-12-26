@@ -24,7 +24,7 @@ module tt_um_wayne_protocol_emulator (
   // Host SPI Slave (oversampled in clk domain — zero CDC)
   // =========================================================================
   logic                   host_miso, host_miso_oe;
-  logic                   host_imem_wr;
+  logic                   host_imem_wr, host_imem_rd_req;
   logic [IMEM_ADDR_W-1:0] host_imem_addr;
   logic [INSTR_W-1:0]     host_imem_wdata, host_imem_rdata;
 
@@ -55,10 +55,11 @@ module tt_um_wayne_protocol_emulator (
     .spi_cs_n   (ui_in[2]),
     .spi_miso   (host_miso),
     .miso_oe    (host_miso_oe),
-    .imem_wr    (host_imem_wr),
-    .imem_addr  (host_imem_addr),
-    .imem_wdata (host_imem_wdata),
-    .imem_rdata (host_imem_rdata),
+    .imem_wr     (host_imem_wr),
+    .imem_rd_req (host_imem_rd_req),
+    .imem_addr   (host_imem_addr),
+    .imem_wdata  (host_imem_wdata),
+    .imem_rdata  (host_imem_rdata),
     .csr_wr     (host_csr_wr),
     .csr_rd     (host_csr_rd),
     .csr_addr   (host_csr_addr),
@@ -80,29 +81,36 @@ module tt_um_wayne_protocol_emulator (
   );
 
   // =========================================================================
-  // Shared IMEM (FF-first 64x16 instance, no reset; single active SM fetch
-  // port registered into ir_q for 2-stage Fetch/Execute & SRAM macro readiness)
+  // Shared IMEM (IHP SG13CMOS5L RM_IHPSG13_1P_256x16_c2_bm_bist hard macro:
+  // 4x capacity, zero IMEM FFs, 1-cycle synchronous read into Stage 2 Execute)
   // =========================================================================
+  logic                   barrel_imem_ren;
   logic [IMEM_ADDR_W-1:0] barrel_imem_addr;
-  logic [INSTR_W-1:0]     barrel_imem_rdata, unused_sm1_rdata;
+  logic [INSTR_W-1:0]     barrel_imem_rdata;
+  logic                   host_imem_req, host_imem_gnt, host_imem_rvalid;
+  logic                   sm_imem_gnt, sm_imem_rvalid;
   logic [7:0]             glb_slot_wheel_q; // [3:0] wheel_cfg, [7] auto_skip
 
-  cw_imem #(
-    .DEPTH     (64),
-    .ADDR_W    (6),
-    .DATA_W    (INSTR_W),
-    .RESET_MEM (1'b0)
+  assign host_imem_req = host_imem_wr | host_imem_rd_req;
+
+  cw_imem_sram #(
+    .ADDR_W (IMEM_ADDR_W),
+    .DATA_W (INSTR_W)
   ) u_imem (
-    .clk        (clk),
-    .rst_n      (rst_n),
-    .host_wr    (host_imem_wr),
-    .host_addr  (host_imem_addr[5:0]),
-    .host_wdata (host_imem_wdata),
-    .host_rdata (host_imem_rdata),
-    .sm0_addr   (barrel_imem_addr[5:0]),
-    .sm0_rdata  (barrel_imem_rdata),
-    .sm1_addr   (6'd0),
-    .sm1_rdata  (unused_sm1_rdata)
+    .clk         (clk),
+    .rst_n       (rst_n),
+    .host_req    (host_imem_req),
+    .host_wr     (host_imem_wr),
+    .host_addr   (host_imem_addr),
+    .host_wdata  (host_imem_wdata),
+    .host_gnt    (host_imem_gnt),
+    .host_rvalid (host_imem_rvalid),
+    .host_rdata  (host_imem_rdata),
+    .sm_req      (barrel_imem_ren),
+    .sm_addr     (barrel_imem_addr),
+    .sm_gnt      (sm_imem_gnt),
+    .sm_rvalid   (sm_imem_rvalid),
+    .sm_rdata    (barrel_imem_rdata)
   );
 
   // =========================================================================
@@ -127,9 +135,9 @@ module tt_um_wayne_protocol_emulator (
   logic [1:0]  cfg_sideset_cnt_q  [NUM_SM];
   logic [3:0]  cfg_jmp_pin_q      [NUM_SM];
   logic        cfg_od_en_q        [NUM_SM];
-  logic [6:0]  cfg_wrap_top_q     [NUM_SM];
-  logic [6:0]  cfg_wrap_bot_q     [NUM_SM];
-  logic [6:0]  cfg_jmp_base_q     [NUM_SM];
+  logic [7:0]  cfg_wrap_top_q     [NUM_SM];
+  logic [7:0]  cfg_wrap_bot_q     [NUM_SM];
+  logic [7:0]  cfg_jmp_base_q     [NUM_SM];
   logic        cfg_in_right_q     [NUM_SM];
   logic        cfg_out_right_q    [NUM_SM];
   logic        cfg_autopush_q     [NUM_SM];
@@ -267,9 +275,9 @@ module tt_um_wayne_protocol_emulator (
         cfg_sideset_cnt_q[si]  <= 2'd0;
         cfg_jmp_pin_q[si]      <= 4'd0;
         cfg_od_en_q[si]        <= 1'b0;
-        cfg_wrap_top_q[si]     <= 7'd31;
-        cfg_wrap_bot_q[si]     <= 7'd0;
-        cfg_jmp_base_q[si]     <= 7'd0;
+        cfg_wrap_top_q[si]     <= 8'd31;
+        cfg_wrap_bot_q[si]     <= 8'd0;
+        cfg_jmp_base_q[si]     <= 8'd0;
         cfg_in_right_q[si]     <= 1'b0;
         cfg_out_right_q[si]    <= 1'b0;
         cfg_autopush_q[si]     <= 1'b0;
@@ -338,9 +346,9 @@ module tt_um_wayne_protocol_emulator (
                   cfg_jmp_pin_q[idx] <= host_csr_wdata[3:0];
                   cfg_od_en_q[idx]   <= host_csr_wdata[4];
                 end
-                4'h6: cfg_wrap_top_q[idx] <= host_csr_wdata[6:0];
-                4'h7: cfg_wrap_bot_q[idx] <= host_csr_wdata[6:0];
-                4'h8: cfg_jmp_base_q[idx] <= host_csr_wdata[6:0];
+                4'h6: cfg_wrap_top_q[idx] <= host_csr_wdata;
+                4'h7: cfg_wrap_bot_q[idx] <= host_csr_wdata;
+                4'h8: cfg_jmp_base_q[idx] <= host_csr_wdata;
                 4'h9: begin
                   cfg_in_right_q[idx]    <= host_csr_wdata[0];
                   cfg_out_right_q[idx]   <= host_csr_wdata[1];
@@ -397,8 +405,8 @@ module tt_um_wayne_protocol_emulator (
                                rx_full[1],      rx_full[0]};
       8'h03: host_csr_rdata = glb_irq_q;
       8'h04: host_csr_rdata = glb_loop_map_q;
-      8'h05: host_csr_rdata = {1'b0, sm_pc_out[0]};
-      8'h06: host_csr_rdata = {1'b0, sm_pc_out[1]};
+      8'h05: host_csr_rdata = sm_pc_out[0];
+      8'h06: host_csr_rdata = sm_pc_out[1];
       8'h07: host_csr_rdata = {1'b0, rx_count[0], 1'b0, tx_count[0]};
       8'h08: host_csr_rdata = {1'b0, rx_count[1], 1'b0, tx_count[1]};
       8'h09: host_csr_rdata = glb_slot_wheel_q;
@@ -412,9 +420,9 @@ module tt_um_wayne_protocol_emulator (
             4'h3: host_csr_rdata = {cfg_sideset_base_q[idx], cfg_set_base_q[idx]};
             4'h4: host_csr_rdata = {cfg_sideset_cnt_q[idx], cfg_set_cnt_m1_q[idx], cfg_out_cnt_m1_q[idx]};
             4'h5: host_csr_rdata = {3'b000, cfg_od_en_q[idx], cfg_jmp_pin_q[idx]};
-            4'h6: host_csr_rdata = {1'b0, cfg_wrap_top_q[idx]};
-            4'h7: host_csr_rdata = {1'b0, cfg_wrap_bot_q[idx]};
-            4'h8: host_csr_rdata = {1'b0, cfg_jmp_base_q[idx]};
+            4'h6: host_csr_rdata = cfg_wrap_top_q[idx];
+            4'h7: host_csr_rdata = cfg_wrap_bot_q[idx];
+            4'h8: host_csr_rdata = cfg_jmp_base_q[idx];
             4'h9: host_csr_rdata = {cfg_push_thresh_q[idx], cfg_autopull_q[idx],
                                     cfg_autopush_q[idx], cfg_out_right_q[idx], cfg_in_right_q[idx]};
             4'hA: host_csr_rdata = {cfg_dpll_en_q[idx], cfg_fe_rx_en_q[idx], cfg_fe_tx_en_q[idx],
@@ -682,6 +690,8 @@ module tt_um_wayne_protocol_emulator (
     .step_pulse        (step_pulse),
     .wheel_cfg         (glb_slot_wheel_q[3:0]),
     .auto_skip         (glb_slot_wheel_q[7]),
+    .host_imem_busy    (host_imem_req),
+    .imem_ren          (barrel_imem_ren),
     .imem_addr         (barrel_imem_addr),
     .imem_rdata        (barrel_imem_rdata),
     .cfg0_clkdiv       (cfg_clkdiv_q[0]),       .cfg1_clkdiv       (cfg_clkdiv_q[1]),
@@ -749,7 +759,7 @@ module tt_um_wayne_protocol_emulator (
 
   // Unused inputs / signals tie-off to prevent lint warnings
   wire _unused = &{ena, ui_in[3], host_csr_rd, host_ctrl_flags[7:5],
-                   host_imem_addr[6], barrel_imem_addr[6], unused_sm1_rdata,
+                   host_imem_gnt, host_imem_rvalid, sm_imem_gnt, sm_imem_rvalid,
                    glb_slot_wheel_q[6:4], barrel_active_sm,
                    crc_result[31:16], crc_raw,
                    sm_stalled[0], sm_stalled[1],

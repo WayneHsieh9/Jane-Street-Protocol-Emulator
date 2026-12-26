@@ -4,9 +4,9 @@
 
 package cw_pkg;
 
-  // Sizing parameters (FF-first IMEM; swappable to IHP CMOS5L SRAM macro later)
-  localparam int IMEM_DEPTH   = 128;
-  localparam int IMEM_ADDR_W  = 7;
+  // Sizing parameters (backed by IHP CMOS5L RM_IHPSG13_1P_256x16_c2_bm_bist SRAM macro)
+  localparam int IMEM_DEPTH   = 256;
+  localparam int IMEM_ADDR_W  = 8;
   localparam int INSTR_W      = 16;
   localparam int NUM_SM       = 2;
   localparam int FIFO_DEPTH   = 4;

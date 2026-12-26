@@ -32,8 +32,9 @@ module cw_host_spi #(
   output logic                   spi_miso,
   output logic                   miso_oe,
 
-  // IMEM host R/W port (combinational rdata)
+  // IMEM host R/W port (1-cycle synchronous SRAM read via imem_rd_req)
   output logic                   imem_wr,
+  output logic                   imem_rd_req,
   output logic [IMEM_ADDR_W-1:0] imem_addr,
   output logic [INSTR_W-1:0]     imem_wdata,
   input  logic [INSTR_W-1:0]     imem_rdata,
@@ -131,6 +132,7 @@ module cw_host_spi #(
   logic [31:0]            word_buf_q;
 
   logic       prep_rd_q;
+  logic       rd_wait_q;
   rd_src_e    rd_src_q;
   logic       crc_b0_sel_q;
   logic       rx_pop_armed_q;
@@ -175,11 +177,13 @@ module cw_host_spi #(
       sub_idx_q      <= 2'd0;
       word_buf_q     <= 32'h0000_0000;
       prep_rd_q      <= 1'b0;
+      rd_wait_q      <= 1'b0;
       rd_src_q       <= RD_NONE;
       crc_b0_sel_q   <= 1'b0;
       rx_pop_armed_q <= 1'b0;
 
       imem_wr        <= 1'b0;
+      imem_rd_req    <= 1'b0;
       imem_addr      <= '0;
       imem_wdata     <= '0;
       csr_wr         <= 1'b0;
@@ -198,8 +202,9 @@ module cw_host_spi #(
       ctrl_flags     <= 8'h00;
     end else begin
       // Default: clear single-cycle strobes
-      imem_wr <= 1'b0;
-      csr_wr  <= 1'b0;
+      imem_wr     <= 1'b0;
+      imem_rd_req <= 1'b0;
+      csr_wr      <= 1'b0;
       csr_rd  <= 1'b0;
       tx_push <= 1'b0;
       rx_pop  <= 1'b0;
@@ -215,12 +220,16 @@ module cw_host_spi #(
         miso_q         <= 1'b0;
         sub_idx_q      <= 2'd0;
         prep_rd_q      <= 1'b0;
+        rd_wait_q      <= 1'b0;
         rd_src_q       <= RD_NONE;
         crc_b0_sel_q   <= 1'b0;
         rx_pop_armed_q <= 1'b0;
       end else begin
-        // Stage 1: prepare outgoing byte 1 clk after byte-7 sck_rise
-        if (prep_rd_q) begin
+        // Wait 1 extra clk cycle for synchronous SRAM A_DOUT after imem_rd_req
+        if (rd_wait_q) begin
+          rd_wait_q <= 1'b0;
+          prep_rd_q <= 1'b1;
+        end else if (prep_rd_q) begin
           prep_rd_q <= 1'b0;
           if (!sck_fall) begin
             shift_out_q <= rd_byte_comb;
@@ -294,12 +303,14 @@ module cw_host_spi #(
                   end
 
                   cw_pkg::CMD_READ_IMEM: begin
-                    imem_ptr_q <= rx_byte_comb[IMEM_ADDR_W-1:0];
-                    imem_addr  <= rx_byte_comb[IMEM_ADDR_W-1:0];
-                    sub_idx_q  <= 2'd0;
-                    rd_src_q   <= RD_IMEM_HI;
-                    prep_rd_q  <= 1'b1;
-                    state_q    <= ST_PAYLOAD;
+                    imem_ptr_q  <= rx_byte_comb[IMEM_ADDR_W-1:0];
+                    imem_addr   <= rx_byte_comb[IMEM_ADDR_W-1:0];
+                    imem_rd_req <= 1'b1;
+                    sub_idx_q   <= 2'd0;
+                    rd_src_q    <= RD_IMEM_HI;
+                    rd_wait_q   <= 1'b1;
+                    prep_rd_q   <= 1'b0;
+                    state_q     <= ST_PAYLOAD;
                   end
 
                   cw_pkg::CMD_WRITE_CSR: begin
@@ -379,9 +390,11 @@ module cw_host_spi #(
                       prep_rd_q  <= 1'b1;
                       sub_idx_q  <= 2'd1;
                     end else begin
-                      rd_src_q  <= RD_IMEM_HI;
-                      prep_rd_q <= 1'b1;
-                      sub_idx_q <= 2'd0;
+                      imem_rd_req <= 1'b1;
+                      rd_src_q    <= RD_IMEM_HI;
+                      rd_wait_q   <= 1'b1;
+                      prep_rd_q   <= 1'b0;
+                      sub_idx_q   <= 2'd0;
                     end
                   end
 

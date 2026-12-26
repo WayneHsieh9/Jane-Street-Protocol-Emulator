@@ -1,38 +1,26 @@
-// ChronoWire 256x16 Single-Port Synchronous IMEM Wrapper (SRAM Upgrade Seam)
-//
-// NOT enabled in default main build (src/config.json / test/Makefile continue
-// to use src/cw_imem.sv FF array). Use this wrapper when migrating cw_sm_barrel
-// to the 2-stage Fetch/Execute pipeline documented in docs/sram_upgrade.md.
-//
-// Modes:
-//   - Define USE_IHP_SRAM : instantiates RM_IHPSG13_1P_256x16_c2_bm_bist macro
-//                           with safe BIST tie-offs (all 0) and A_DLY=1'b1.
-//   - Default (undefined) : 1-cycle synchronous behavioral model matching the
-//                           single-port arbitration and latency of the SRAM
-//                           macro for pre-hardening Verilator/Icarus/cocotb sims.
+// ChronoWire 256x16 Single-Port Synchronous IMEM Wrapper
+// Directly instantiates the IHP SG13CMOS5L hard macro
+// RM_IHPSG13_1P_256x16_c2_bm_bist (zero IMEM flip-flops, 4x capacity over
+// the prior 64x16 FF array, 1-cycle synchronous read latency feeding Stage 2
+// Execute directly in cw_sm_barrel).
 //
 // Arbitration:
-//   - Host port has strict priority over SM fetch on the single 1P port.
-//   - Outputs host_gnt / sm_gnt (same-cycle) and host_rvalid / sm_rvalid
-//     (1-cycle registered) so callers know when rdata is valid.
-//   - Read-during-write on the same address returns undefined data in real
-//     1P SRAM; the arbiter prevents simultaneous host and SM access.
-//
-// NOTE: Verify exact macro pin polarities (A_MEN/A_WEN/A_REN/A_BM) against the
-// installed ihp-sg13cmos5l PDK before enabling USE_IHP_SRAM for tapeout.
+//   - Host port (WRITE_IMEM / READ_IMEM) has strict priority over SM fetch.
+//   - Synthesis/lint uses the blackbox stub in src/sram_bb.v.
+//   - RTL and GL simulations use test/sram_model/*.v with -DFUNCTIONAL -DSIM.
 //
 // SPDX-License-Identifier: Apache-2.0
 `default_nettype none
 
 module cw_imem_sram #(
-  parameter int DEPTH  = 256,
+  parameter int DEPTH  = cw_pkg::IMEM_DEPTH,
   parameter int ADDR_W = 8,
   parameter int DATA_W = 16
 ) (
   input  logic              clk,
   input  logic              rst_n,
 
-  // Host single-port request (priority over SM fetch)
+  // Host single-port request (strict priority over SM fetch)
   input  logic              host_req,
   input  logic              host_wr,
   input  logic [ADDR_W-1:0] host_addr,
@@ -83,7 +71,7 @@ module cw_imem_sram #(
     end
   end
 
-  // Track which requester receives next cycle's synchronous sram_dout
+  // Track which requester owns the registered A_DOUT on the following cycle
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       host_rvalid <= 1'b0;
@@ -94,13 +82,8 @@ module cw_imem_sram #(
     end
   end
 
-  // -------------------------------------------------------------------------
-  // Backing Storage: Hard IHP Macro or 1-Cycle Synchronous Behavioral Model
-  // -------------------------------------------------------------------------
-`ifdef USE_IHP_SRAM
-  // Confirm active polarities, bus widths, and PG pins against installed PDK!
-  wire _unused_rst_n = &{1'b0, rst_n, DEPTH[0]};
-
+  // Hard IHP SG13CMOS5L 256x16 SRAM macro (instance name "u_sram" referenced
+  // by MACROS and PDN_MACRO_CONNECTIONS in src/config.json as "u_imem.u_sram")
   RM_IHPSG13_1P_256x16_c2_bm_bist u_sram (
     .A_CLK       (clk),
     .A_MEN       (sram_men),
@@ -109,9 +92,8 @@ module cw_imem_sram #(
     .A_ADDR      (sram_addr[7:0]),
     .A_DIN       (sram_din[15:0]),
     .A_BM        (16'hFFFF),
-    .A_DLY       (1'b1),
+    .A_DLY       (1'b1),       // mandatory tie-high per IHP macro datasheet
     .A_DOUT      (sram_dout[15:0]),
-    // Unused BIST interface safely tied off to 0
     .A_BIST_CLK  (1'b0),
     .A_BIST_EN   (1'b0),
     .A_BIST_MEN  (1'b0),
@@ -121,30 +103,11 @@ module cw_imem_sram #(
     .A_BIST_DIN  (16'd0),
     .A_BIST_BM   (16'd0)
   );
-`else
-  // 1-cycle synchronous single-port behavioral model (no bulk array reset,
-  // matching physical SRAM power-up semantics).
-  wire _unused_rst_n = &{1'b0, rst_n};
-
-  logic [DATA_W-1:0] mem [0:DEPTH-1];
-  logic [DATA_W-1:0] dout_q;
-
-  always_ff @(posedge clk) begin
-    if (sram_men) begin
-      if (sram_wen) begin
-        mem[sram_addr] <= sram_din;
-      end else if (sram_ren) begin
-        dout_q <= mem[sram_addr];
-      end
-    end
-  end
-
-  assign sram_dout = dout_q;
-`endif
 
   assign host_rdata = sram_dout;
   assign sm_rdata   = sram_dout;
 
-endmodule
+  wire _unused_depth = &{1'b0, DEPTH[0]};
 
+endmodule
 `default_nettype wire

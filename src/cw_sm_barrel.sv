@@ -24,7 +24,10 @@ module cw_sm_barrel #(
   input  logic [3:0]             wheel_cfg,      // slot owner bit for slots 0..3
   input  logic                   auto_skip,      // yield idle/unready slot to other SM
 
-  // Single shared IMEM fetch port (ready for 1P synchronous SRAM macro)
+  // Single shared IMEM fetch port (1-cycle synchronous IHP SRAM macro;
+  // A_DOUT feeds Stage 2 cw_sm_exec directly — zero extra ir_q FFs needed!)
+  input  logic                   host_imem_busy,
+  output logic                   imem_ren,
   output logic [IMEM_ADDR_W-1:0] imem_addr,
   input  logic [INSTR_W-1:0]     imem_rdata,
 
@@ -39,9 +42,9 @@ module cw_sm_barrel #(
   input  logic [1:0]             cfg0_sideset_cnt, cfg1_sideset_cnt,
   input  logic [3:0]             cfg0_jmp_pin,     cfg1_jmp_pin,
   input  logic                   cfg0_od_en,       cfg1_od_en,
-  input  logic [6:0]             cfg0_wrap_top,    cfg1_wrap_top,
-  input  logic [6:0]             cfg0_wrap_bot,    cfg1_wrap_bot,
-  input  logic [6:0]             cfg0_jmp_base,    cfg1_jmp_base,
+  input  logic [IMEM_ADDR_W-1:0] cfg0_wrap_top,    cfg1_wrap_top,
+  input  logic [IMEM_ADDR_W-1:0] cfg0_wrap_bot,    cfg1_wrap_bot,
+  input  logic [IMEM_ADDR_W-1:0] cfg0_jmp_base,    cfg1_jmp_base,
   input  logic                   cfg0_in_right,    cfg1_in_right,
   input  logic                   cfg0_out_right,   cfg1_out_right,
   input  logic                   cfg0_autopush,    cfg1_autopush,
@@ -98,7 +101,7 @@ module cw_sm_barrel #(
   output logic                   active_sm_out
 );
 
-  localparam int CTX_W = 135;
+  localparam int CTX_W = 136;
 
   // -------------------------------------------------------------------------
   // Per-SM Context Registers + Slot Wheel State
@@ -116,10 +119,10 @@ module cw_sm_barrel #(
   logic [1:0]      clkdiv_zero_q;
 
   // Stage 1 -> Stage 2 Fetch/Execute pipeline registers
+  // (SRAM A_DOUT serves as the registered instruction register directly)
   logic            exec_valid_q;
   logic            exec_is_step_q;
   logic            act_sm_q;
-  logic [INSTR_W-1:0] ir_q;
 
   wire [7:0] fe_events0_eff = {
     fe_events0[7] | fe_eop_pend_q[0],
@@ -190,11 +193,15 @@ module cw_sm_barrel #(
     end
   end
 
-  wire fetch_sel0    = fetch_valid && !fetch_sm;
-  wire fetch_sel1    = fetch_valid &&  fetch_sm;
+  // Yield Stage 1 fetch whenever host SPI owns the 1P SRAM macro
+  wire fetch_valid_raw;
+  assign fetch_valid_raw = fetch_valid;
+  wire fetch_sel0    = fetch_valid_raw && !host_imem_busy && !fetch_sm;
+  wire fetch_sel1    = fetch_valid_raw && !host_imem_busy &&  fetch_sm;
   wire fetch_is_step = fetch_sm ? (!en[1] && rdy1_step) : (!en[0] && rdy0_step);
 
-  // Single shared IMEM fetch port (latched into ir_q at end of Stage 1)
+  // Single shared IMEM fetch port (latched into SRAM A_DOUT at end of Stage 1)
+  assign imem_ren  = fetch_valid_raw && !host_imem_busy;
   assign imem_addr = fetch_sm ? ctx1_q.pc : ctx0_q.pc;
 
   // Stage 2 active signals driven from pipeline registers; squash in-flight
@@ -232,7 +239,7 @@ module cw_sm_barrel #(
     .exec_valid       (exec_valid),
     .ctx_in           (ex_ctx_in),
     .ctx_out          (ex_ctx_out),
-    .imem_rdata       (ir_q),
+    .imem_rdata       (imem_rdata),
     .cfg_in_base      (act_sm ? cfg1_in_base      : cfg0_in_base),
     .cfg_out_base     (act_sm ? cfg1_out_base     : cfg0_out_base),
     .cfg_set_base     (act_sm ? cfg1_set_base     : cfg0_set_base),
@@ -360,7 +367,6 @@ module cw_sm_barrel #(
       exec_valid_q      <= 1'b0;
       exec_is_step_q    <= 1'b0;
       act_sm_q          <= 1'b0;
-      ir_q              <= '0;
     end else if (soft_rst) begin
       ctx0_q            <= '0;
       ctx0_q.pc         <= cfg0_jmp_base;
@@ -376,14 +382,12 @@ module cw_sm_barrel #(
       exec_valid_q      <= 1'b0;
       exec_is_step_q    <= 1'b0;
       act_sm_q          <= 1'b0;
-      ir_q              <= '0;
     end else begin
-      // Stage 1 -> Stage 2 pipeline register update
-      exec_valid_q <= fetch_valid;
-      if (fetch_valid) begin
+      // Stage 1 -> Stage 2 pipeline register update (paired with SRAM A_DOUT)
+      exec_valid_q <= imem_ren;
+      if (imem_ren) begin
         exec_is_step_q <= fetch_is_step;
         act_sm_q       <= fetch_sm;
-        ir_q           <= imem_rdata;
       end
 
       // Park 4-slot wheel at slot 0 while both SMs are idle for deterministic start

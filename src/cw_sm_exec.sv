@@ -9,7 +9,7 @@
 module cw_sm_exec #(
   parameter int IMEM_ADDR_W = cw_pkg::IMEM_ADDR_W,
   parameter int INSTR_W     = cw_pkg::INSTR_W,
-  parameter int CTX_W       = 135
+  parameter int CTX_W       = 136
 ) (
   input  logic                   exec_valid,
   input  logic [CTX_W-1:0]       ctx_in,
@@ -26,9 +26,9 @@ module cw_sm_exec #(
   input  logic [2:0]             cfg_set_cnt_m1,
   input  logic [1:0]             cfg_sideset_cnt,
   input  logic [3:0]             cfg_jmp_pin,
-  input  logic [6:0]             cfg_wrap_top,
-  input  logic [6:0]             cfg_wrap_bot,
-  input  logic [6:0]             cfg_jmp_base,
+  input  logic [IMEM_ADDR_W-1:0] cfg_wrap_top,
+  input  logic [IMEM_ADDR_W-1:0] cfg_wrap_bot,
+  input  logic [IMEM_ADDR_W-1:0] cfg_jmp_base,
   input  logic                   cfg_in_right,
   input  logic                   cfg_out_right,
   input  logic                   cfg_autopush,
@@ -366,7 +366,7 @@ module cw_sm_exec #(
 
             if (jmp_take) begin
               pc_override      = 1'b1;
-              next_pc_override = cfg_jmp_base + {2'b00, operands[4:0]};
+              next_pc_override = cfg_jmp_base + {{(IMEM_ADDR_W-5){1'b0}}, operands[4:0]};
             end
           end
 
@@ -501,7 +501,7 @@ module cw_sm_exec #(
                 end
                 cw_pkg::OUT_PC: begin
                   pc_override      = 1'b1;
-                  next_pc_override = cfg_jmp_base + {2'b00, out_val[4:0]};
+                  next_pc_override = cfg_jmp_base + {{(IMEM_ADDR_W-5){1'b0}}, out_val[4:0]};
                 end
                 cw_pkg::OUT_FE_TX: begin
                   fe_tx_valid = 1'b1;
