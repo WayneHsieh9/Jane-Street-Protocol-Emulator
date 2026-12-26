@@ -484,7 +484,7 @@ async def test_diff_fuzz_random(dut):
     dut.rst_n.value = 1
     await RisingEdge(dut.clk)
 
-    iss = ChronoWireISS()
+    iss = ChronoWireISS(pipeline_2stage=True)
     rng = random.Random(seed)
     total_cycles = 0
     known_pre_post_autopull_skips = 0
@@ -591,14 +591,14 @@ async def test_diff_fixed_regressions_and_known_divergences(dut):
     await RisingEdge(dut.clk)
     dut.rst_n.value = 1
     await RisingEdge(dut.clk)
-    iss = ChronoWireISS()
+    iss = ChronoWireISS(pipeline_2stage=True)
 
     # Fixed #1: IN autopush byte selection when in_right=True && push_thresh <= 8
     cfg1 = SmConfig(in_right=True, autopush=True, push_thresh=8, in_base=0, wrap_bot=0, wrap_top=1, jmp_base=0)
     words1 = [encode_set(1, 0x1A), encode_in(1, 8)]  # SET X, 0x1A; IN X, 8
     await load_and_reset_scenario(dut, iss, cfg1, words1, 0, [], 0, 0, 0)
     dut.en.value = 1
-    for _ in range(2):
+    for _ in range(4):  # 2-stage pipeline @ clkdiv=0: 2 cycles/instr
         await RisingEdge(dut.clk); await ReadOnly(); iss.step(); await FallingEdge(dut.clk)
     assert read_rtl_state(dut)["rx_fifo"] == [0x1A]
     assert read_iss_state(iss)["rx_fifo"] == [0x1A]
@@ -608,7 +608,8 @@ async def test_diff_fixed_regressions_and_known_divergences(dut):
     words2 = [encode_in(4, 4)]  # IN STATUS, 4 (tx_empty=1)
     await load_and_reset_scenario(dut, iss, cfg2, words2, 0, [], 0, 0, 0)
     dut.en.value = 1
-    await RisingEdge(dut.clk); await ReadOnly(); iss.step()
+    for _ in range(2):
+        await RisingEdge(dut.clk); await ReadOnly(); iss.step(); await FallingEdge(dut.clk)
     assert read_rtl_state(dut)["isr"] == 0x000F
     assert read_iss_state(iss)["isr"] == 0x000F
 
@@ -617,7 +618,7 @@ async def test_diff_fixed_regressions_and_known_divergences(dut):
     words3 = [encode_set(1, 0x1F), encode_in(1, 8)]  # fill RX FIFO 4 times, then stall on 5th
     await load_and_reset_scenario(dut, iss, cfg3, words3, 0, [], 0, 0, 0)
     dut.en.value = 1
-    for _ in range(10):
+    for _ in range(20):
         await RisingEdge(dut.clk); await ReadOnly(); iss.step()
         assert read_rtl_state(dut)["isr"] == read_iss_state(iss)["isr"]
         assert read_rtl_state(dut)["isr_cnt"] == read_iss_state(iss)["isr_cnt"]
@@ -629,7 +630,8 @@ async def test_diff_fixed_regressions_and_known_divergences(dut):
     words4 = [encode_mov(1, 0, 0)]  # MOV X, PINS
     await load_and_reset_scenario(dut, iss, cfg4, words4, 0, [], 0xFF, 0x54, 0)
     dut.en.value = 1
-    await RisingEdge(dut.clk); await ReadOnly(); iss.step()
+    for _ in range(2):
+        await RisingEdge(dut.clk); await ReadOnly(); iss.step(); await FallingEdge(dut.clk)
     assert read_rtl_state(dut)["x"] == (0x54 >> 2)
     assert read_iss_state(iss)["x"] == (0x54 >> 2)
 
@@ -638,7 +640,8 @@ async def test_diff_fixed_regressions_and_known_divergences(dut):
     words5 = [encode_out(1, 8)]  # OUT X, 8
     await load_and_reset_scenario(dut, iss, cfg5, words5, 0, [0xAA, 0xBB], 0, 0, 0)
     dut.en.value = 1
-    await RisingEdge(dut.clk); await ReadOnly(); iss.step()
+    for _ in range(2):
+        await RisingEdge(dut.clk); await ReadOnly(); iss.step(); await FallingEdge(dut.clk)
     assert read_rtl_state(dut)["tx_fifo"] == [0xBB]
     assert read_iss_state(iss)["tx_fifo"] == [0xBB]
     assert read_rtl_state(dut)["osr_cnt"] == 0
@@ -649,7 +652,8 @@ async def test_diff_fixed_regressions_and_known_divergences(dut):
     words6 = [encode_set(0, 16, side=2, sideset_cnt=2)]  # SET PINS, 16 side 2
     await load_and_reset_scenario(dut, iss, cfg6, words6, 0, [], 0, 0, 0)
     dut.en.value = 1
-    await RisingEdge(dut.clk); await ReadOnly(); iss.step()
+    for _ in range(2):
+        await RisingEdge(dut.clk); await ReadOnly(); iss.step(); await FallingEdge(dut.clk)
     assert read_rtl_state(dut)["out_bus"] == 0x2400
     assert read_iss_state(iss)["out_bus"] == 0x2400
 
@@ -658,20 +662,24 @@ async def test_diff_fixed_regressions_and_known_divergences(dut):
     words_ts = [encode_set(1, 0), encode_ctrl(4), encode_ctrl(3)]  # SET X,0; CTRL TS_SNAP; CTRL TS_RST
     await load_and_reset_scenario(dut, iss, cfg_ts, words_ts, 0, [], 0, 0, 0)
     dut.en.value = 1
-    await RisingEdge(dut.clk); await ReadOnly(); iss.step(); await FallingEdge(dut.clk)  # SET X,0
-    await RisingEdge(dut.clk); await ReadOnly(); iss.step(); await FallingEdge(dut.clk)  # CTRL TS_SNAP
-    assert read_rtl_state(dut)["ts_latch"] == 1
-    assert read_iss_state(iss)["ts_latch"] == 2
-    await RisingEdge(dut.clk); await ReadOnly(); iss.step(); await FallingEdge(dut.clk)  # CTRL TS_RST
+    for _ in range(2):  # SET X,0
+        await RisingEdge(dut.clk); await ReadOnly(); iss.step(); await FallingEdge(dut.clk)
+    for _ in range(2):  # CTRL TS_SNAP
+        await RisingEdge(dut.clk); await ReadOnly(); iss.step(); await FallingEdge(dut.clk)
+    assert read_rtl_state(dut)["ts_latch"] == 3
+    assert read_iss_state(iss)["ts_latch"] == 4
+    for _ in range(2):  # CTRL TS_RST
+        await RisingEdge(dut.clk); await ReadOnly(); iss.step(); await FallingEdge(dut.clk)
     assert read_rtl_state(dut)["ts_latch"] == 0
-    assert read_iss_state(iss)["ts_latch"] == 2
+    assert read_iss_state(iss)["ts_latch"] == 4
 
     # Known Divergence C: od_en=1 forces uio_oe <= ~val on pin writes even if prior oe==0
     cfg_od = SmConfig(od_en=True, set_base=0, set_cnt_m1=0, wrap_bot=0, wrap_top=0, jmp_base=0)
     words_od = [encode_set(0, 0)]  # SET PINS, 0 without prior SET PINDIRS, 1
     await load_and_reset_scenario(dut, iss, cfg_od, words_od, 0, [], 0, 0, 0)
     dut.en.value = 1
-    await RisingEdge(dut.clk); await ReadOnly(); iss.step()
+    for _ in range(2):
+        await RisingEdge(dut.clk); await ReadOnly(); iss.step(); await FallingEdge(dut.clk)
     assert read_rtl_state(dut)["uio_oe"] == 0x01
     assert read_iss_state(iss)["uio_oe"] == 0x00
 

@@ -723,7 +723,8 @@ class FrontEndSlice:
 class ChronoWireISS:
     """Cycle-accurate golden ISS for the 2-SM ChronoWire ASIC."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, pipeline_2stage: bool = False) -> None:
+        self.pipeline_2stage: bool = pipeline_2stage
         self.imem: List[int] = [0] * IMEM_DEPTH
         self.cfg: List[SmConfig] = [SmConfig(), SmConfig()]
         self.ctx: List[SmCtx] = [SmCtx(), SmCtx()]
@@ -738,6 +739,10 @@ class ChronoWireISS:
         self.uo0_as_proto: bool = False
         self.loop_map: List[int] = [0, 0]
         self.glb_irq: int = 0  # 8-bit
+        # 2-stage Fetch/Execute barrel scheduler state (mirrors cw_sm_barrel.sv)
+        self.wheel_cfg: int = 0b1010
+        self.auto_skip: bool = True
+        self._init_pipeline_state()
         # External pin environment
         self.ext_ui_in_proto: int = 0  # ui_in[7:5] (3 bits)
         self.ext_uio_out: int = 0  # 8 bits
@@ -752,6 +757,15 @@ class ChronoWireISS:
         self.oe_bus: List[int] = [0, 0]  # per-SM physical oe_bus
         self.cycle: int = 0
         self._resolve_pins()
+
+    def _init_pipeline_state(self) -> None:
+        self.slot_q: int = 0
+        self.pend_step_q: List[bool] = [False, False]
+        self.clkdiv_zero_q: List[bool] = [True, True]
+        self.exec_valid_q: bool = False
+        self.exec_is_step_q: bool = False
+        self.act_sm_q: int = 0
+        self.ir_q: int = 0
 
     # ------------------------------------------------------------------
     # Reset / Program loading / FIFO host interface
@@ -779,6 +793,7 @@ class ChronoWireISS:
         self.uio_oe = 0
         self.uo_out = 0
         self.cycle = 0
+        self._init_pipeline_state()
         self._resolve_pins()
 
     def soft_reset(self) -> None:
@@ -791,6 +806,7 @@ class ChronoWireISS:
         self.glb_irq = 0
         self.out_bus = [0, 0]
         self.oe_bus = [0, 0]
+        self._init_pipeline_state()
         self._resolve_pins()
 
     def load_program(
@@ -1135,6 +1151,9 @@ class ChronoWireISS:
     def step(self, emul_en: bool = True, force_step: bool = False) -> None:
         """Advance the entire ChronoWire chip by 1 clock cycle."""
         self.cycle += 1
+        if self.pipeline_2stage:
+            self._step_pipeline_2stage(emul_en=emul_en, force_step=force_step)
+            return
         if not emul_en and not force_step:
             return
 
@@ -1147,6 +1166,72 @@ class ChronoWireISS:
             self.ctx[sm].ts_cnt = (self.ctx[sm].ts_cnt + 1) & 0xFFFF
             fe_tuples[sm] = self.fe[sm].step(self.cfg[sm], in_buses[sm])
             self._step_sm(sm, in_buses[sm])
+
+        self._resolve_pins(fe_tuples)
+
+    def _step_pipeline_2stage(self, emul_en: bool = True, force_step: bool = False) -> None:
+        """2-stage Fetch/Execute barrel step mirroring cw_sm_barrel.sv exactly."""
+        en = [emul_en and self.sm_en[0], emul_en and self.sm_en[1]]
+        in_buses = [self._sm_in_bus(0), self._sm_in_bus(1)]
+
+        # Stage 1: Fetch arbitration (single IMEM port, 1-cycle same-SM hazard)
+        busy = [self.exec_valid_q and (self.act_sm_q == s) for s in (0, 1)]
+        rdy_run = [en[s] and self.clkdiv_zero_q[s] for s in (0, 1)]
+        rdy_step = [(not en[s]) and (force_step or self.pend_step_q[s]) for s in (0, 1)]
+        rdy = [(rdy_run[s] or rdy_step[s]) and (not busy[s]) for s in (0, 1)]
+
+        slot_pref = (self.wheel_cfg >> self.slot_q) & 1
+        fetch_valid = False
+        fetch_sm = slot_pref
+        if rdy[0] or rdy[1]:
+            other = 1 - slot_pref
+            if rdy[slot_pref]:
+                fetch_sm = slot_pref
+                fetch_valid = True
+            elif self.auto_skip and rdy[other]:
+                fetch_sm = other
+                fetch_valid = True
+        fetch_is_step = (not en[fetch_sm]) and rdy_step[fetch_sm]
+        fetched_ir = self.imem[self.ctx[fetch_sm].pc & 0x7F] if fetch_valid else 0
+
+        # Stage 2: Execute registered instruction (squash if halted run instr)
+        exec_valid = self.exec_valid_q and (self.exec_is_step_q or en[self.act_sm_q])
+        act_sm = self.act_sm_q
+        fe_tuples: List[Tuple[int, int, int, int]] = [(0, 0, 0, 0), (0, 0, 0, 0)]
+        for s in (0, 1):
+            self.ctx[s].stalled = False
+            if en[s] or (exec_valid and act_sm == s):
+                self.ctx[s].ts_cnt = (self.ctx[s].ts_cnt + 1) & 0xFFFF
+            if en[s] or force_step:
+                fe_tuples[s] = self.fe[s].step(self.cfg[s], in_buses[s])
+
+        if exec_valid:
+            if self.ctx[act_sm].delay_cnt > 0:
+                self.ctx[act_sm].delay_cnt -= 1
+            else:
+                self._exec_instr(act_sm, self.ir_q, in_buses[act_sm])
+
+        # Sequential pipeline / wheel / pending-step / clkdiv updates
+        self.exec_valid_q = fetch_valid
+        if fetch_valid:
+            self.exec_is_step_q = fetch_is_step
+            self.act_sm_q = fetch_sm
+            self.ir_q = fetched_ir
+        self.slot_q = 0 if (not en[0] and not en[1]) else ((self.slot_q + 1) & 3)
+        for s in (0, 1):
+            fsel = fetch_valid and (fetch_sm == s)
+            if en[s]:
+                self.pend_step_q[s] = False
+            elif force_step:
+                self.pend_step_q[s] = not fsel
+            elif fsel:
+                self.pend_step_q[s] = False
+            if fsel:
+                self.ctx[s].clkdiv_cnt = self.cfg[s].clkdiv & 0xFFFF
+                self.clkdiv_zero_q[s] = (self.ctx[s].clkdiv_cnt == 0)
+            elif en[s] and not self.clkdiv_zero_q[s]:
+                self.ctx[s].clkdiv_cnt = (self.ctx[s].clkdiv_cnt - 1) & 0xFFFF
+                self.clkdiv_zero_q[s] = (self.ctx[s].clkdiv_cnt == 0)
 
         self._resolve_pins(fe_tuples)
 
@@ -1172,6 +1257,11 @@ class ChronoWireISS:
 
         # Fetch
         instr = self.imem[ctx.pc & 0x7F]
+        self._exec_instr(sm, instr, in_bus)
+
+    def _exec_instr(self, sm: int, instr: int, in_bus: int) -> None:
+        c = self.cfg[sm]
+        ctx = self.ctx[sm]
         ctx.last_instr = instr
         op = (instr >> 13) & 0x7
         ss_del = (instr >> 8) & 0x1F
