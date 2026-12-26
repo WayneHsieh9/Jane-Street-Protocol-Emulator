@@ -1,6 +1,6 @@
 # Architecture & ISA Specification (v1.0 — Frozen M1 Contract)
 
-**Target:** Tiny Tapeout IHP 130 nm CMOS5L (`ttihp27a`), **8×4 tiles** (~1.0 mm²), **60 MHz** RP2350 demo-board clock  
+**Target:** Tiny Tapeout IHP 130 nm CMOS5L (`ttihp27a`), **8×4 tiles** (`1724.16 × 710.64 µm`), **40 MHz** slow-corner sign-off (`44.35 / 70.22 / 106.73 MHz`), **60 MHz** typical silicon (RP2350 demo board)  
 **Design Name:** **ChronoWire** — Composable Programmable Protocol Fabric  
 **Top Module:** `tt_um_wayne_protocol_emulator`  
 **Shared RTL Contract:** [cw_pkg.sv](file:///Users/waynehsieh/jane_street/Jane-Street-Protocol-Emulator/src/cw_pkg.sv)
@@ -32,25 +32,27 @@ Additional low-cost differentiators:
 ```mermaid
 flowchart LR
     HOST["Host SPI Slave\n(clk-oversampled, zero CDC)"] -->|"cmd/addr/data"| CSR["CSR & Control\n(+ Cross-Trigger / Loopback)"]
-    HOST -->|"wr/rd"| IMEM["IMEM Wrapper\n(FF Array → IHP SRAM later)"]
-    IMEM --> SM0["SM0 Step Engine\n+ Context"]
-    IMEM --> SM1["SM1 Step Engine\n+ Context"]
-    CSR --> SM0
-    CSR --> SM1
-    SM0 <--> FIFO0["TX/RX FIFOs\n(4×8b)"]
-    SM1 <--> FIFO1["TX/RX FIFOs\n(4×8b)"]
-    SM0 <--> CRC["Shared GF(2) Engine\n(1–32b CRC/LFSR/PRBS)"]
-    SM1 <--> CRC
-    SM0 <--> FE0["Front-End Slice 0\n(Codec + Stuffer + DPLL)"]
-    SM1 <--> FE1["Front-End Slice 1\n(Codec + Stuffer + DPLL)"]
+    HOST -->|"wr/rd"| IMEM["IMEM Wrapper\n(64×16 FF → 128 seam → 256 SRAM)"]
+    IMEM --> WHEEL["Barrel-Threaded TDM Wheel\n(cw_sm_barrel + cw_sm_exec)"]
+    WHEEL <--> CTX0["SM0 Context"]
+    WHEEL <--> CTX1["SM1 Context"]
+    CSR --> WHEEL
+    CTX0 <--> FIFO0["TX/RX FIFOs\n(4×8b)"]
+    CTX1 <--> FIFO1["TX/RX FIFOs\n(4×8b)"]
+    WHEEL <--> CRC["Shared GF(2) Engine\n(1–32b CRC/LFSR/PRBS)"]
+    CTX0 <--> FE0["Front-End Slice 0\n(Codec + Stuffer + DPLL)"]
+    CTX1 <--> FE1["Front-End Slice 1\n(Codec + Stuffer + DPLL)"]
     FE0 <--> MUX["Programmable Pin & Loopback Matrix"]
     FE1 <--> MUX
     MUX <--> PINS["uo_out[7:0], uio[7:0], ui_in[7:5]"]
 ```
 
-### Explicit Future-Proof Seams
-1. **IMEM Wrapper (`cw_imem`):** Currently a **128 × 16-bit FF array** (2,048 FFs, shared with per-SM `wrap_bot`/`wrap_top`/`jmp_base`). Clean read/write port interface allows dropping in **IHP CMOS5L SRAM macro(s)** later without touching SM datapaths.
-2. **Barrel-Threaded Slot Wheel Seam:** `cw_sm_core` cleanly separates SM context state (`sm_ctx_t`) from execution logic. Initial build instantiates **2 independent 60 MHz SMs** (1 inst/cycle each for 10BASE-T headroom). Swapping the dispatcher to a **programmable TDM slot wheel** (e.g., 4 contexts sharing 1 pipeline with `[SM0, SM0, SM0, SM1]`) is localized to the top-level dispatch wrapper.
+### IMEM Sizing Reconciliation & Upgrade Seams
+1. **IMEM Wrapper (`cw_imem` → `cw_imem_sram`):**
+   - **Active silicon (`main` `64c047e`):** `tt_um_wayne_protocol_emulator.sv` instantiates **`64 × 16-bit`** flip-flops (`DEPTH=64`, `ADDR_W=6`, `RESET_MEM=0`) to relieve routing congestion while fitting all 8 firmware programs (`6..40` words each; `tools/asm.py --check` and `tools/rp2350_loader.py` default to `imem_depth=64`).
+   - **ISA / CSR seam:** `cw_pkg::IMEM_DEPTH = 128` (`IMEM_ADDR_W = 7`), so `cw_host_spi`, `cw_sm_barrel`, and the CSR registers (`EXEC_WRAP`, `EXEC_WRAP2`, `JMP_BASE`, `SM0_PC`, `SM1_PC`) carry 7-bit address fields (bit `[6]` unused on the 64-word FF build).
+   - **SRAM macro roadmap:** An **opt-in** `256 × 16-bit` IHP CMOS5L SRAM scaffold (`RM_IHPSG13_1P_256x16_c2_bm_bist`) lives in `src/sram_bb.v`, `src/cw_imem_sram.sv`, `sram/`, and [docs/sram_upgrade.md](sram_upgrade.md). Reaching all 256 words widens `IMEM_ADDR_W` to 8 (reusing currently unused bit `[7]` of the wrap/base CSRs) and adds a 2-stage Fetch/Execute pipeline for the 1-cycle synchronous `1P` macro.
+2. **Barrel-Threaded 4-Slot TDM Wheel (`cw_sm_barrel` + `cw_sm_exec`, active on `main`):** `cw_sm_barrel` time-multiplexes both SM contexts (`sm_ctx_t`) over a single shared combinational execute engine (`cw_sm_exec`) and a **single IMEM fetch port**, cutting flattened generic cell count from `32,184 → 25,281` (`-21.4%`, `-36.6%` vs initial `39,897`) and adding 1-cycle FE RX pulse hold latches so neither SM misses a `rx_byte_valid`/`rx_bit_valid` pulse across TDM slots. Configured via **`CSR 0x09` (`GLB_SLOT_WHEEL`)** (default `0x8A`: `auto_skip=1`, 50/50 `[SM0, SM1, SM0, SM1]`; `0x88` selects 75/25 `[SM0, SM0, SM0, SM1]` for 10BASE-T). `cw_sm_core.sv` is retained as a standalone single-SM reference/seam.
 
 ---
 
@@ -95,7 +97,7 @@ Framed by `host_cs_n == 0`:
 | `0x08` | `CRC_READ` | `reg[7:0]`, 4 dummy bytes | Read 32-bit CRC/LFSR result (MSB-first) |
 | `0x0F` | `CTRL` | `flags[7:0]` | `[1:0]` run mask, `[2]` single-step pulse, `[3]` soft reset, `[4]` clear sticky IRQs |
 
-*Max host SCK:* ≤ 12 MHz cleanly oversampled by 60 MHz `clk`.
+*Max host SCK:* `<= clk / 5` cleanly oversampled via 2-FF synchronizers (≤ 8 MHz at 40 MHz slow-corner sign-off, ≤ 12 MHz at 60 MHz typical silicon).
 
 ---
 
@@ -134,6 +136,7 @@ Framed by `host_cs_n == 0`:
 | `0x06` | `SM1_PC` | RO | `[6:0]` current PC |
 | `0x07` | `FIFO_LVL_0` | RO | `{rx_cnt[3:0], tx_cnt[3:0]}` |
 | `0x08` | `FIFO_LVL_1` | RO | `{rx_cnt[3:0], tx_cnt[3:0]}` |
+| `0x09` | `GLB_SLOT_WHEEL` | RW | `[3:0]` 4-slot TDM `wheel_cfg` (slot `k` runs SM `wheel_cfg[k]`), `[6:4]` reserved, `[7]` `auto_skip`. Reset `0x8A` (`auto_skip=1`, 50/50 `[SM0, SM1, SM0, SM1]`); `0x88` = 75/25 `[SM0, SM0, SM0, SM1]` |
 
 ### Per-SM (`SM0 = 0x20 + off`, `SM1 = 0x40 + off`)
 | Off | Name | Bits |
