@@ -15,7 +15,8 @@ project:
 
   source_files:
     - "cw_pkg.sv"
-    - "cw_imem.sv"
+    - "sram_bb.v"
+    - "cw_imem_sram.sv"
     - "cw_fifo.sv"
     - "cw_host_spi.sv"
     - "cw_front_end.sv"
