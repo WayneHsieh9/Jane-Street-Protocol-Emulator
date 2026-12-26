@@ -309,6 +309,8 @@ module tb_diff_fuzz (
     .irq_clr0          (sm_irq_clr0),           .irq_clr1          (sm_irq_clr1),
     .fe_events0        (fe_events0),            .fe_events1        (fe_events1),
     .fe_rx_data0       (fe_rx_data0),           .fe_rx_data1       (fe_rx_data1),
+    .fe_rx_bit0        (1'b0),                  .fe_rx_bit1        (1'b0),
+    .fe_dpll_unlock0   (1'b0),                  .fe_dpll_unlock1   (1'b0),
     .fe_tx_valid0      (sm_fe_tx_valid0),       .fe_tx_valid1      (sm_fe_tx_valid1),
     .fe_tx_data0       (sm_fe_tx_data0),        .fe_tx_data1       (sm_fe_tx_data1),
     .fe_tx_bit_we0     (sm_fe_tx_bit_we0),      .fe_tx_bit_we1     (sm_fe_tx_bit_we1),

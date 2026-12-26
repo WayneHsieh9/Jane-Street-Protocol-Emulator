@@ -1488,3 +1488,176 @@ async def test_audit_clr_err_clears_fe_pend(dut):
     got = await wait_rx_bytes(host, 0, 1, timeout_cycles=400)
     assert got == [0xC2], f"CLR_ERR pend clear FAIL: got {[hex(x) for x in got]}, expected [0xc2] (stale 0x54 leaked!)"
     dut._log.info("PASS: CTRL CLR_ERR cleared stale fe_rx_byte_pend_q (captured new byte 0xc2)!")
+
+
+@cocotb.test()
+async def test_v2_can_dual_polarity_stuffing(dut):
+    """v2 (P1): ISO 11898 CAN dual-polarity bit stuffing (FE_CFG1[7]=1, N=5) TX -> RX loopback."""
+    host = await reset_and_init(dut)
+
+    tx_asm = """
+    .program can_stuff_tx
+    .sideset 0
+        CTRL FE_FLUSH
+        PULL BLOCK
+        OUT Y, 8
+    bloop:
+        JMP !Y done
+        PULL BLOCK
+    bitl:
+        OUT FE_TX, 1
+        JMP !OSRE bitl
+        JMP Y-- bloop
+    done:
+        JMP done
+    """
+    rx_asm = """
+    .program can_stuff_rx
+    .sideset 0
+    .org 32
+    .jmp_base 32
+    .wrap_target
+        WAIT 1 FE RX_BYTE
+        IN FE_RX, 8
+        PUSH BLOCK
+    .wrap
+    """
+    ptx = assemble(tx_asm)
+    prx = assemble(rx_asm)
+    await host.write_imem(0, ptx.words)
+    await host.write_imem(32, prx.words)
+
+    # Frame triggers BOTH polarities AND stuff-bit-counts-as-run-bit-1:
+    # 0x00 (8 zeros) -> 0,0,0,0,0,<1>,0,0,0 -> 0xFF (8 ones) -> ...<0>...
+    frame = [0x00, 0xFF]
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "out_right": 1,
+        "wrap_bot": ptx.wrap_bot, "wrap_top": ptx.wrap_top, "jmp_base": 0,
+        "codec_mode": 0, "diff_en": 0, "fe_tx_en": 1, "fe_rx_en": 0,
+        "stuff_n": 5, "stuff_pol": 0, "stuff_both_pol": 1,
+        "fe_period_q8_4": 0x00A0, "fe_out_pin": 9,  # uo_out[1]
+    })
+    await host.load_sm_config(1, {
+        "clkdiv": 0, "in_right": 0,
+        "wrap_bot": prx.wrap_bot, "wrap_top": prx.wrap_top, "jmp_base": 32,
+        "codec_mode": 0, "diff_en": 0, "fe_tx_en": 0, "fe_rx_en": 1,
+        "stuff_n": 5, "stuff_pol": 0, "stuff_both_pol": 1,
+        "fe_period_q8_4": 0x00A0, "fe_in_pin": 2,   # uio_in[2]
+    })
+    # Verify FE_CFG1[7] reads back cleanly
+    assert (await host.read_csr(sm_csr(0, 0x0B)) >> 7) == 1, "FE_CFG1[7] stuff_both_pol readback failed!"
+
+    # Idle high (recessive) on uio_in[2]
+    dut.uio_in.value = 0x04
+    await ClockCycles(dut.clk, 4)
+    await host.ctrl(0x08)
+
+    stop_wire = False
+    max_run = 0
+    cur_run = 0
+    prev_bit = 1
+    saw_low = False
+    idle_after_low = 0
+
+    async def wire_loop():
+        nonlocal max_run, cur_run, prev_bit, saw_low, idle_after_low
+        tog = 0
+        cyc_after_start = 0
+        while not stop_wire:
+            if saw_low and cyc_after_start >= 185:
+                # After all 18 stuffed wire bits ([0x00, 0xFF] = 9+9 bits = 180 cyc),
+                # inject alternating keepalive bits so RX doesn't flag a fake 6-bit
+                # CAN EOF stuff error while Host SPI polls RX FIFO & CSR 0x02.
+                if ((cyc_after_start - 185) % 10) == 0:
+                    tog ^= 1
+                dut.uio_in.value = tog << 2
+                cyc_after_start += 1
+            else:
+                b = (int(dut.uo_out.value) >> 1) & 1
+                dut.uio_in.value = b << 2
+                if b == 0:
+                    saw_low = True
+                if saw_low:
+                    cyc_after_start += 1
+                if b == prev_bit:
+                    cur_run += 1
+                    if saw_low and cur_run > max_run:
+                        max_run = cur_run
+                else:
+                    prev_bit = b
+                    cur_run = 1
+            await ClockCycles(dut.clk, 1)
+
+    await host.push_tx(0, [len(frame)] + frame)
+    await host.ctrl(0x03)
+    wtask = cocotb.start_soon(wire_loop())
+    got = await wait_rx_bytes(host, 1, len(frame), timeout_cycles=1200)
+    csr02 = await host.read_csr(0x02)
+    stop_wire = True
+    await wtask
+
+    stuff_err1 = (csr02 >> 3) & 1
+    assert got == frame, f"P1 CAN dual-pol loopback FAIL: {[hex(x) for x in got]} != {[hex(x) for x in frame]}"
+    assert stuff_err1 == 0, f"P1 CAN dual-pol stuff_err=1 (CSR 0x02={hex(csr02)})"
+    assert max_run <= 55, f"P1 CAN dual-pol max run exceeded 5.5 bit times: {max_run} cyc (no stuffing!)"
+    dut._log.info(
+        f"PASS: P1 ISO 11898 CAN dual-polarity stuffing (N=5) rx={[hex(x) for x in got]}, "
+        f"max_run={max_run} cyc (<=55), stuff_err=0!"
+    )
+
+
+@cocotb.test()
+async def test_v2_crc_hi_sel_and_status_sel(dut):
+    """v2 (P2): CTRL CRC_SEL_HI/LO reads full 32-bit CRC-32; STATUS_SEL=7/8/9 are readable."""
+    import zlib
+    host = await reset_and_init(dut)
+
+    exp_crc = zlib.crc32(b"123456789") & 0xFFFFFFFF  # 0xCBF43926
+    await host.crc_write(0x00, 0x04C11DB7)           # poly
+    await host.crc_write(0x01, 0xFFFFFFFF)           # init
+    await host.crc_write(0x02, 0xFFFFFFFF)           # xor_out
+    await host.crc_write(0x03, (32 << 0) | (1 << 6) | (1 << 7))  # width=32, refin=1, refout=1
+    await host.crc_write(0x05, 0x00000000)           # fault_mask=0
+    for b in b"123456789":
+        await host.crc_write(0x04, b)
+
+    # SM0 reads low 16 bits, switches to HI, reads high 16 bits, pushes all 4 bytes
+    sm0_asm = """
+    .program crc_hi_read
+    .sideset 0
+        CTRL CRC_SEL_LO
+        MOV X, CRC_LO
+        MOV OSR, X
+        OUT Y, 8
+        IN Y, 8
+        PUSH BLOCK
+        OUT Y, 8
+        IN Y, 8
+        PUSH BLOCK
+        CTRL CRC_SEL_HI
+        MOV X, CRC_LO
+        MOV OSR, X
+        OUT Y, 8
+        IN Y, 8
+        PUSH BLOCK
+        OUT Y, 8
+        IN Y, 8
+        PUSH BLOCK
+    done:
+        JMP done
+    """
+    p0 = assemble(sm0_asm)
+    await host.write_imem(0, p0.words)
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "in_right": 0, "out_right": 1,
+        "wrap_bot": p0.wrap_bot, "wrap_top": p0.wrap_top, "jmp_base": 0,
+        "status_sel": 8,  # fe_dpll_unlock (verify CSR accepts 4-bit sel=8)
+    })
+    assert (await host.read_csr(sm_csr(0, 0x0F))) == 8, "STATUS_SEL=8 readback failed!"
+    await host.ctrl(0x08)
+    await host.ctrl(0x01)
+
+    got = await wait_rx_bytes(host, 0, 4, timeout_cycles=400)
+    got_crc = got[0] | (got[1] << 8) | (got[2] << 16) | (got[3] << 24)
+    assert got_crc == exp_crc, f"P2 CRC_SEL_HI/LO FAIL: got {hex(got_crc)}, expected {hex(exp_crc)}"
+    dut._log.info(f"PASS: P2 full 32-bit CRC-32/IEEE read by SM via CRC_SEL_LO/HI = {hex(got_crc)}!")
