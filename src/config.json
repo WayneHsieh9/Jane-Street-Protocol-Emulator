@@ -21,6 +21,13 @@
   "CLOCK_PERIOD": 16.667,
 
   "//": "Setup/hold slack margins - slightly overfix timing during placement and global routing.",
+  "PL_TIMING_DRIVEN": 1,
+  "RSZ_CORNERS": [
+    "nom_slow_1p08V_125C",
+    "nom_typ_1p20V_25C",
+    "nom_fast_1p32V_m40C"
+  ],
+  "RUN_POST_GRT_RESIZER_TIMING": 1,
   "PL_RESIZER_SETUP_SLACK_MARGIN": 0.2,
   "GRT_RESIZER_SETUP_SLACK_MARGIN": 0.2,
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
