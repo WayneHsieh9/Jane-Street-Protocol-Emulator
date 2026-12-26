@@ -18,6 +18,11 @@ from typing import Dict, List, Optional, Sequence, Tuple
 # Frozen ISA constants (mirror src/cw_pkg.sv)
 # ---------------------------------------------------------------------------
 
+# IMEM sizing:
+#   - ACTIVE_IMEM_DEPTH = 64  : active FF instance in tt_um_wayne_protocol_emulator.sv
+#   - IMEM_DEPTH        = 128 : cw_pkg::IMEM_DEPTH (7-bit ISA/CSR seam)
+#   - IHP SRAM roadmap  = 256 : opt-in RM_IHPSG13_1P_256x16_c2_bm_bist scaffold
+ACTIVE_IMEM_DEPTH = 64
 IMEM_DEPTH = 128
 IMEM_ADDR_W = 7
 INSTR_W = 16
@@ -953,12 +958,261 @@ def assemble_file(path: str | Path, sideset_cnt: Optional[int] = None, jmp_base:
 
 
 # ---------------------------------------------------------------------------
+# Static IMEM & Basic-Block Cycle Checker
+# ---------------------------------------------------------------------------
+
+def _is_stalling_insn(word: int) -> bool:
+    """Return True if the instruction can stall indefinitely at runtime."""
+    op = (word >> 13) & 0x7
+    payload = word & 0xFF
+    if op == OP_WAIT:
+        return True
+    if op == OP_OUT:
+        dst = (payload >> 5) & 0x7
+        return dst == OUT_DSTS["FE_TX"]
+    if op == OP_PUSH_PULL:
+        blk = (payload >> 5) & 0x1
+        return blk == 1
+    if op == OP_IRQ_CTRL:
+        is_ctrl = (payload >> 7) & 0x1
+        clr = (payload >> 6) & 0x1
+        wait = (payload >> 5) & 0x1
+        return (is_ctrl == 0) and (clr == 0) and (wait == 1)
+    return False
+
+
+def _insn_delay(word: int, sideset_cnt: int) -> int:
+    """Extract inline post-instruction delay cycles [0 .. 2^(5-S)-1]."""
+    delay_bits = 5 - sideset_cnt
+    return (word >> 8) & ((1 << delay_bits) - 1)
+
+
+def check_program(
+    prog: AsmProgram,
+    imem_depth: int = ACTIVE_IMEM_DEPTH,
+    max_block_cycles: Optional[int] = None,
+) -> dict:
+    """Run static IMEM, jump-bound, wrap-range, and basic-block cycle checks.
+
+    Returns a structured dictionary with:
+      - imem_used        : number of words in prog.words
+      - imem_depth       : checked IMEM depth (default 64, active silicon FF array)
+      - origin           : starting IMEM address
+      - end_addr         : last occupied IMEM address (or origin when empty)
+      - errors           : list of fatal validation error strings
+      - warnings         : list of non-fatal warning strings
+      - blocks           : list of basic-block dicts (start, end, label, insn_count,
+                           min_cycles, max_cycles, has_stall, targets)
+      - jmp_offset_ok    : True if jmp_base and all JMP targets fit in [0, imem_depth)
+      - wrap_ok          : True if 0 <= wrap_bot <= wrap_top < imem_depth
+    """
+    errors: List[str] = []
+    warnings: List[str] = []
+    jmp_offset_ok = True
+    wrap_ok = True
+
+    if imem_depth <= 0:
+        errors.append(f"imem_depth must be > 0, got {imem_depth}")
+        return {
+            "imem_used": len(prog.words),
+            "imem_depth": imem_depth,
+            "origin": prog.origin,
+            "end_addr": prog.origin + len(prog.words) - 1 if prog.words else prog.origin,
+            "errors": errors,
+            "warnings": warnings,
+            "blocks": [],
+            "jmp_offset_ok": False,
+            "wrap_ok": False,
+        }
+
+    imem_used = len(prog.words)
+    end_addr = prog.origin + imem_used - 1 if imem_used > 0 else prog.origin
+
+    if not (0 <= prog.sideset_cnt <= 3):
+        errors.append(f"Invalid sideset_cnt={prog.sideset_cnt}; must be 0..3")
+        eff_ss = max(0, min(3, prog.sideset_cnt))
+    else:
+        eff_ss = prog.sideset_cnt
+
+    # IMEM capacity check
+    if prog.origin < 0:
+        errors.append(f"Invalid origin={prog.origin}; must be >= 0")
+    if imem_used > 0 and (prog.origin + imem_used > imem_depth):
+        errors.append(
+            f"IMEM overflow: addresses {prog.origin}..{end_addr} ({imem_used} words) "
+            f"exceed imem_depth={imem_depth}"
+        )
+    elif imem_used > imem_depth:
+        errors.append(f"IMEM overflow: {imem_used} words exceed imem_depth={imem_depth}")
+
+    # jmp_base check
+    if not (0 <= prog.jmp_base < imem_depth):
+        errors.append(f"jmp_base={prog.jmp_base} out of range 0..{imem_depth - 1}")
+        jmp_offset_ok = False
+
+    # Wrap range check
+    if prog.wrap_top < prog.wrap_bot:
+        errors.append(f"Invalid wrap range: wrap_top ({prog.wrap_top}) < wrap_bot ({prog.wrap_bot})")
+        wrap_ok = False
+    if not (0 <= prog.wrap_bot < imem_depth):
+        errors.append(f"wrap_bot={prog.wrap_bot} out of range 0..{imem_depth - 1}")
+        wrap_ok = False
+    if not (0 <= prog.wrap_top < imem_depth):
+        errors.append(f"wrap_top={prog.wrap_top} out of range 0..{imem_depth - 1}")
+        wrap_ok = False
+
+    if wrap_ok and imem_used > 0:
+        if prog.wrap_bot < prog.origin or prog.wrap_top > end_addr:
+            warnings.append(
+                f"Wrap range [{prog.wrap_bot}..{prog.wrap_top}] extends outside "
+                f"program addresses [{prog.origin}..{end_addr}]"
+            )
+
+    # Reverse label map (first label per address)
+    addr_to_label: Dict[int, str] = {}
+    for lbl, laddr in prog.labels.items():
+        addr_to_label.setdefault(laddr, lbl)
+
+    # Pass 1: validate JMP targets and collect basic-block leaders
+    leaders: set[int] = set()
+    if imem_used > 0:
+        leaders.add(prog.origin)
+        if prog.origin <= prog.wrap_bot <= end_addr:
+            leaders.add(prog.wrap_bot)
+        for laddr in prog.labels.values():
+            if prog.origin <= laddr <= end_addr:
+                leaders.add(laddr)
+        if prog.origin <= prog.wrap_top < end_addr:
+            leaders.add(prog.wrap_top + 1)
+
+    jmp_info: Dict[int, Tuple[int, int]] = {}  # addr -> (cond, target_addr)
+    for idx, word in enumerate(prog.words):
+        addr = prog.origin + idx
+        op = (word >> 13) & 0x7
+        payload = word & 0xFF
+        if op == OP_JMP:
+            cond = (payload >> 5) & 0x7
+            offset = payload & 0x1F
+            target_addr = prog.jmp_base + offset
+            jmp_info[addr] = (cond, target_addr)
+            if not (0 <= target_addr < imem_depth):
+                errors.append(
+                    f"JMP at addr {addr} targets {target_addr} "
+                    f"(jmp_base={prog.jmp_base} + offset={offset}), out of range 0..{imem_depth - 1}"
+                )
+                jmp_offset_ok = False
+            elif imem_used > 0 and not (prog.origin <= target_addr <= end_addr):
+                warnings.append(
+                    f"JMP at addr {addr} targets {target_addr} outside program "
+                    f"addresses [{prog.origin}..{end_addr}]"
+                )
+            if prog.origin <= target_addr <= end_addr:
+                leaders.add(target_addr)
+            if addr + 1 <= end_addr:
+                leaders.add(addr + 1)
+        elif op == OP_OUT and ((payload >> 5) & 0x7) == OUT_DSTS["PC"]:
+            if addr + 1 <= end_addr:
+                leaders.add(addr + 1)
+
+    # Pass 2: build basic blocks and compute cycle counts
+    blocks: List[dict] = []
+    if imem_used > 0:
+        sorted_leaders = sorted(leaders)
+        for b_idx, b_start in enumerate(sorted_leaders):
+            if b_idx + 1 < len(sorted_leaders):
+                b_end = sorted_leaders[b_idx + 1] - 1
+            else:
+                b_end = end_addr
+
+            min_cycles = 0
+            has_stall = False
+            stalls: List[int] = []
+            for addr in range(b_start, b_end + 1):
+                word = prog.words[addr - prog.origin]
+                delay = _insn_delay(word, eff_ss)
+                min_cycles += 1 + delay
+                if _is_stalling_insn(word):
+                    has_stall = True
+                    stalls.append(addr)
+
+            # Outgoing static successor addresses
+            targets: List[int] = []
+            last_word = prog.words[b_end - prog.origin]
+            last_op = (last_word >> 13) & 0x7
+            fallthrough = prog.wrap_bot if b_end == prog.wrap_top else (b_end + 1 if b_end < end_addr else None)
+            if last_op == OP_JMP:
+                cond, target_addr = jmp_info[b_end]
+                targets.append(target_addr)
+                if cond != 0 and fallthrough is not None and fallthrough not in targets:
+                    targets.append(fallthrough)
+            elif last_op == OP_OUT and ((last_word & 0xFF) >> 5) == OUT_DSTS["PC"]:
+                pass  # dynamic computed target
+            elif fallthrough is not None:
+                targets.append(fallthrough)
+
+            blk = {
+                "start": b_start,
+                "end": b_end,
+                "label": addr_to_label.get(b_start),
+                "insn_count": b_end - b_start + 1,
+                "min_cycles": min_cycles,
+                "max_cycles": None if has_stall else min_cycles,
+                "has_stall": has_stall,
+                "stalls": stalls,
+                "targets": targets,
+            }
+            blocks.append(blk)
+
+            if max_block_cycles is not None and min_cycles > max_block_cycles:
+                lbl_note = f" ({blk['label']})" if blk["label"] else ""
+                warnings.append(
+                    f"Block {b_start}..{b_end}{lbl_note} min_cycles={min_cycles} "
+                    f"exceeds max_block_cycles={max_block_cycles}"
+                )
+
+    return {
+        "imem_used": imem_used,
+        "imem_depth": imem_depth,
+        "origin": prog.origin,
+        "end_addr": end_addr,
+        "errors": errors,
+        "warnings": warnings,
+        "blocks": blocks,
+        "jmp_offset_ok": jmp_offset_ok,
+        "wrap_ok": wrap_ok,
+    }
+
+
+def format_check_report(name: str, report: dict) -> str:
+    """Format a check_program() report for human-readable CLI output."""
+    status = "PASS" if not report["errors"] else "FAIL"
+    lines = [
+        f"[{status}] {name}: {report['imem_used']}/{report['imem_depth']} IMEM words "
+        f"(addr {report['origin']}..{report['end_addr']}, "
+        f"jmp_ok={report['jmp_offset_ok']}, wrap_ok={report['wrap_ok']}, "
+        f"blocks={len(report['blocks'])})"
+    ]
+    for blk in report["blocks"]:
+        lbl = f" {blk['label']}:" if blk["label"] else ""
+        cyc_str = f"{blk['min_cycles']}+" if blk["has_stall"] else str(blk["max_cycles"])
+        lines.append(
+            f"  block [{blk['start']:2d}..{blk['end']:2d}]{lbl:<16s} "
+            f"insns={blk['insn_count']:2d}  cycles={cyc_str:<5s}  targets={blk['targets']}"
+        )
+    for err in report["errors"]:
+        lines.append(f"  ERROR: {err}")
+    for warn in report["warnings"]:
+        lines.append(f"  WARN:  {warn}")
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="ChronoWire 16-bit ISA Assembler")
-    parser.add_argument("input", help="Input .asm file")
+    parser.add_argument("input", nargs="+", help="Input .asm file (multiple allowed with --check)")
     parser.add_argument("-o", "--output", help="Output file (defaults to stdout)")
     parser.add_argument(
         "--format",
@@ -968,9 +1222,59 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--sideset", type=int, default=None, help="Override sideset_cnt (0..3)")
     parser.add_argument("--jmp-base", type=int, default=0, help="Default jmp_base offset")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Run static IMEM, jump-bound, wrap-range, and basic-block cycle checks",
+    )
+    parser.add_argument(
+        "--imem-depth",
+        type=int,
+        default=ACTIVE_IMEM_DEPTH,
+        help=f"IMEM depth for --check (default: {ACTIVE_IMEM_DEPTH})",
+    )
+    parser.add_argument(
+        "--max-block-cycles",
+        type=int,
+        default=None,
+        help="Optional basic-block cycle budget warning threshold for --check",
+    )
     args = parser.parse_args(argv)
 
-    prog = assemble_file(args.input, sideset_cnt=args.sideset, jmp_base=args.jmp_base)
+    if args.check:
+        if args.output and len(args.input) > 1:
+            parser.error("-o/--output cannot be used with multiple input files")
+        reports: List[Tuple[str, dict]] = []
+        failed = False
+        for inp in args.input:
+            prog = assemble_file(inp, sideset_cnt=args.sideset, jmp_base=args.jmp_base)
+            rep = check_program(
+                prog,
+                imem_depth=args.imem_depth,
+                max_block_cycles=args.max_block_cycles,
+            )
+            reports.append((inp, rep))
+            if rep["errors"]:
+                failed = True
+        if args.format == "json":
+            payload = (
+                reports[0][1]
+                if len(reports) == 1
+                else {name: rep for name, rep in reports}
+            )
+            out = json.dumps(payload, indent=2) + "\n"
+        else:
+            out = "".join(format_check_report(name, rep) for name, rep in reports)
+        if args.output:
+            Path(args.output).write_text(out, encoding="utf-8")
+        else:
+            print(out, end="")
+        return 1 if failed else 0
+
+    if len(args.input) != 1:
+        parser.error("Multiple input files are only supported with --check")
+    inp = args.input[0]
+    prog = assemble_file(inp, sideset_cnt=args.sideset, jmp_base=args.jmp_base)
 
     if args.format == "hex":
         out = prog.to_hex_text()
@@ -978,7 +1282,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         out = prog.to_json()
     else:
         lines = [
-            f"# Generated by tools/asm.py from {args.input}",
+            f"# Generated by tools/asm.py from {inp}",
             f"WORDS = {[f'0x{w:04X}' for w in prog.words]}".replace("'", ""),
             f"WRAP_BOT = {prog.wrap_bot}",
             f"WRAP_TOP = {prog.wrap_top}",
