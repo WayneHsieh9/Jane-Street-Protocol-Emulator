@@ -466,8 +466,10 @@ module cw_front_end (
 
     if (fe_rx_en && rx_primed && !se0_det) begin
       if (codec_mode == cw_pkg::CODEC_MANCH) begin
-        if (edge_det && rx_active && rx_manch_first && (rx_phase < manch_win_min)) begin
-          // False-start recovery: commit the true mid-bit value once (no phantom 0)
+        if (edge_det && rx_active && rx_manch_first &&
+            (rx_phase >= 17'h00020) && (rx_phase < manch_win_min)) begin
+          // False-start recovery: commit the true mid-bit value once (no phantom 0);
+          // ignore 1-cycle D+/D- skew bounce (rx_phase == 0x00010).
           rx_raw_bit_ev  = 1'b1;
           rx_raw_bit_val = rx_bit_raw;
         end else if (rx_manch_pend_q && !edge_det && (rx_phase_inc >= manch_win_min)) begin
@@ -600,10 +602,12 @@ module cw_front_end (
               rx_phase        <= 17'h00010;
               rx_good_cnt     <= 2'd0;
             end
-          end else if (edge_det && rx_manch_first && (rx_phase < manch_win_min)) begin
+          end else if (edge_det && rx_manch_first &&
+                       (rx_phase >= 17'h00020) && (rx_phase < manch_win_min)) begin
             // IEEE 802.3 false-start recovery: previous edge was a 0.5T leading
             // boundary of a '1' bit (idle H -> L -> H). Re-lock on this true
             // mid-bit edge; rx_raw_bit_ev commits rx_bit_raw cleanly once.
+            // Require rx_phase >= 2 clk to ignore 1-cycle D+/D- skew bounce.
             rx_manch_first  <= 1'b0;
             rx_manch_pend_q <= 1'b0;
             rx_phase        <= 17'h00010;

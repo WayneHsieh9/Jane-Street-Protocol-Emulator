@@ -394,36 +394,48 @@ module cw_sm_barrel #(
       slot_q <= (en == 2'b00) ? 2'd0 : (slot_q + 2'd1);
 
       // Latch 1-cycle FE event pulses per owning SM until explicitly consumed
-      // by WAIT 1 FE or IN FE_RX; consuming a live pulse leaves pend=0, while
-      // consuming a pending pulse during a simultaneous new pulse preserves it.
-      fe_rx_bit_pend_q[0]  <= (sel0 && ex_fe_ev_consume[0])
+      // by WAIT 1 FE or IN FE_RX (or discarded by CTRL CLR_ERR, matching RX
+      // state reset in cw_front_end); consuming a live pulse leaves pend=0,
+      // while consuming a pending pulse during a simultaneous new pulse preserves it.
+      fe_rx_bit_pend_q[0]  <= (sel0 && ex_fe_clr_err) ? 1'b0
+                              : (sel0 && ex_fe_ev_consume[0])
                               ? (fe_rx_bit_pend_q[0]  ? fe_events0[0] : 1'b0)
                               : (fe_events0[0] | fe_rx_bit_pend_q[0]);
-      fe_rx_bit_pend_q[1]  <= (sel1 && ex_fe_ev_consume[0])
+      fe_rx_bit_pend_q[1]  <= (sel1 && ex_fe_clr_err) ? 1'b0
+                              : (sel1 && ex_fe_ev_consume[0])
                               ? (fe_rx_bit_pend_q[1]  ? fe_events1[0] : 1'b0)
                               : (fe_events1[0] | fe_rx_bit_pend_q[1]);
-      fe_rx_byte_pend_q[0] <= (sel0 && ex_fe_ev_consume[1])
+      fe_rx_byte_pend_q[0] <= (sel0 && ex_fe_clr_err) ? 1'b0
+                              : (sel0 && ex_fe_ev_consume[1])
                               ? (fe_rx_byte_pend_q[0] ? fe_events0[1] : 1'b0)
                               : (fe_events0[1] | fe_rx_byte_pend_q[0]);
-      fe_rx_byte_pend_q[1] <= (sel1 && ex_fe_ev_consume[1])
+      fe_rx_byte_pend_q[1] <= (sel1 && ex_fe_clr_err) ? 1'b0
+                              : (sel1 && ex_fe_ev_consume[1])
                               ? (fe_rx_byte_pend_q[1] ? fe_events1[1] : 1'b0)
                               : (fe_events1[1] | fe_rx_byte_pend_q[1]);
-      fe_edge_pend_q[0]    <= (sel0 && ex_fe_ev_consume[3])
+      fe_edge_pend_q[0]    <= (sel0 && ex_fe_clr_err) ? 1'b0
+                              : (sel0 && ex_fe_ev_consume[3])
                               ? (fe_edge_pend_q[0]    ? fe_events0[3] : 1'b0)
                               : (fe_events0[3] | fe_edge_pend_q[0]);
-      fe_edge_pend_q[1]    <= (sel1 && ex_fe_ev_consume[3])
+      fe_edge_pend_q[1]    <= (sel1 && ex_fe_clr_err) ? 1'b0
+                              : (sel1 && ex_fe_ev_consume[3])
                               ? (fe_edge_pend_q[1]    ? fe_events1[3] : 1'b0)
                               : (fe_events1[3] | fe_edge_pend_q[1]);
-      fe_eop_pend_q[0]     <= (sel0 && ex_fe_ev_consume[7])
+      fe_eop_pend_q[0]     <= (sel0 && ex_fe_clr_err) ? 1'b0
+                              : (sel0 && ex_fe_ev_consume[7])
                               ? (fe_eop_pend_q[0]     ? fe_events0[7] : 1'b0)
                               : (fe_events0[7] | fe_eop_pend_q[0]);
-      fe_eop_pend_q[1]     <= (sel1 && ex_fe_ev_consume[7])
+      fe_eop_pend_q[1]     <= (sel1 && ex_fe_clr_err) ? 1'b0
+                              : (sel1 && ex_fe_ev_consume[7])
                               ? (fe_eop_pend_q[1]     ? fe_events1[7] : 1'b0)
                               : (fe_events1[7] | fe_eop_pend_q[1]);
 
-      // Track pending single-step pulses for halted SMs (consumed at Fetch)
-      pend_step_q[0] <= (step_pulse && !en[0]) ? !fetch_sel0 : (fetch_sel0 ? 1'b0 : pend_step_q[0]);
-      pend_step_q[1] <= (step_pulse && !en[1]) ? !fetch_sel1 : (fetch_sel1 ? 1'b0 : pend_step_q[1]);
+      // Track pending single-step pulses for halted SMs (consumed at Fetch;
+      // discard any stale latched step once the SM enters run mode).
+      pend_step_q[0] <= en[0] ? 1'b0
+                        : (step_pulse ? !fetch_sel0 : (fetch_sel0 ? 1'b0 : pend_step_q[0]));
+      pend_step_q[1] <= en[1] ? 1'b0
+                        : (step_pulse ? !fetch_sel1 : (fetch_sel1 ? 1'b0 : pend_step_q[1]));
 
       // Context 0 update (clkdiv owned by Fetch/countdown; datapath by Execute).
       // ts_cnt ticks every cycle en[0] is high, including Fetch and TDM waits (H1/M3).
