@@ -92,7 +92,9 @@ package cw_pkg;
   localparam logic [4:0] CTRL_CRC_RST  = 5'd2;
   localparam logic [4:0] CTRL_TS_RST   = 5'd3;
   localparam logic [4:0] CTRL_TS_SNAP  = 5'd4;
-  localparam logic [4:0] CTRL_CLR_ERR  = 5'd5;
+  localparam logic [4:0] CTRL_CLR_ERR    = 5'd5;
+  localparam logic [4:0] CTRL_CRC_SEL_LO = 5'd6;
+  localparam logic [4:0] CTRL_CRC_SEL_HI = 5'd7;
 
   // SET destinations [7:5]
   localparam logic [2:0] SET_PINS      = 3'd0;

@@ -61,6 +61,8 @@ module cw_sm_exec #(
   // Front-end slice interface
   input  logic [7:0]             fe_events,
   input  logic [7:0]             fe_rx_data,
+  input  logic                   fe_rx_bit,
+  input  logic                   fe_dpll_unlock,
   output logic [7:0]             fe_ev_consume,
   output logic                   fe_tx_valid,
   output logic [7:0]             fe_tx_data,
@@ -75,6 +77,8 @@ module cw_sm_exec #(
   output logic                   crc_wr,
   output logic [7:0]             crc_wdata,
   output logic                   crc_rst,
+  output logic                   crc_sel_we,
+  output logic                   crc_sel_hi,
 
   // CSR writeback for SET JMP_BASE_LO instruction
   output logic                   jmp_base_we,
@@ -240,6 +244,8 @@ module cw_sm_exec #(
     crc_wr           = 1'b0;
     crc_wdata        = 8'd0;
     crc_rst          = 1'b0;
+    crc_sel_we       = 1'b0;
+    crc_sel_hi       = 1'b0;
 
     jmp_base_we      = 1'b0;
     jmp_base_wdata   = 5'd0;
@@ -291,6 +297,9 @@ module cw_sm_exec #(
       4'd4:    status_bit = fe_events[cw_pkg::FE_EV_SE0];
       4'd5:    status_bit = fe_events[cw_pkg::FE_EV_STUFFERR];
       4'd6:    status_bit = fe_events[cw_pkg::FE_EV_LOCK];
+      4'd7:    status_bit = fe_rx_bit;
+      4'd8:    status_bit = fe_dpll_unlock;
+      4'd9:    status_bit = fe_events[cw_pkg::FE_EV_RX_BIT];
       default: status_bit = 1'b0;
     endcase
     status_word = status_bit ? 16'hFFFF : 16'h0000;
@@ -634,7 +643,15 @@ module cw_sm_exec #(
                   ctx_d.ts_latch = 16'd0;
                 end
                 cw_pkg::CTRL_TS_SNAP:  ctx_d.ts_latch = ctx_q.ts_cnt;
-                cw_pkg::CTRL_CLR_ERR:  fe_clr_err     = 1'b1;
+                cw_pkg::CTRL_CLR_ERR:    fe_clr_err = 1'b1;
+                cw_pkg::CTRL_CRC_SEL_LO: begin
+                  crc_sel_we = 1'b1;
+                  crc_sel_hi = 1'b0;
+                end
+                cw_pkg::CTRL_CRC_SEL_HI: begin
+                  crc_sel_we = 1'b1;
+                  crc_sel_hi = 1'b1;
+                end
                 default:               ;
               endcase
             end

@@ -18,6 +18,7 @@ module cw_front_end (
   input  wire        dpll_en,         // Enable Micro-DPLL edge resync
   input  wire [2:0]  stuff_n,         // Bit stuffing threshold (0=off, 1..7)
   input  wire        stuff_pol,       // Match bit polarity triggering stuff bit
+  input  wire        stuff_both_pol,  // 1=dual-polarity run stuffing (ISO 11898 CAN 2.0)
   input  wire [2:0]  dpll_gain,       // Phase-nudge gain (0..7)
   input  wire [15:0] fe_period_q8_4,  // Bit period in Q12.4/Q8.4 clk cycles/bit
 
@@ -110,7 +111,8 @@ module cw_front_end (
   logic [1:0]  tx_state;
   logic [15:0] tx_acc;            // Q12.4 countdown accumulator
   logic [2:0]  tx_stuff_cnt;      // Consecutive match-bit counter (0..7)
-  logic        tx_stuff_pending;  // Insert ~stuff_pol before next data bit/EOP
+  logic        tx_stuff_last_q;   // Previous TX bit for dual-polarity CAN stuffing
+  logic        tx_stuff_pending;  // Insert complement bit before next data bit/EOP
   logic        tx_nrzi_state;     // Current NRZI / idle line level (1 = J/mark)
   logic        tx_cur_bit;        // Active bit level (for Manchester H1)
   logic        tx_out_reg;        // Uninverted TX output bit
@@ -183,6 +185,7 @@ module cw_front_end (
       tx_acc           <= 16'd0;
       tx_tick_q        <= 1'b1;
       tx_stuff_cnt     <= 3'd0;
+      tx_stuff_last_q  <= 1'b0;
       tx_stuff_pending <= 1'b0;
       tx_nrzi_state    <= 1'b1;
       tx_cur_bit       <= 1'b1;
@@ -195,6 +198,7 @@ module cw_front_end (
       tx_acc           <= 16'd0;
       tx_tick_q        <= 1'b1;
       tx_stuff_cnt     <= 3'd0;
+      tx_stuff_last_q  <= 1'b0;
       tx_stuff_pending <= 1'b0;
       tx_nrzi_state    <= 1'b1;
       tx_cur_bit       <= 1'b1;
@@ -214,12 +218,15 @@ module cw_front_end (
           tx_acc        <= 16'd0;
           tx_tick_q     <= 1'b1;
           if (tx_stuff_pending) begin
+            logic sbit;
+            sbit             = stuff_both_pol ? ~tx_stuff_last_q : ~stuff_pol;
             tx_stuff_pending <= 1'b0;
-            tx_stuff_cnt     <= 3'd0;
-            tx_cur_bit       <= ~stuff_pol;
-            tx_out_reg       <= codec_tx_next_line(codec_mode, ~stuff_pol, tx_nrzi_state);
+            tx_stuff_last_q  <= sbit;
+            tx_stuff_cnt     <= (stuff_both_pol && (stuff_n > 3'd1)) ? 3'd1 : 3'd0;
+            tx_cur_bit       <= sbit;
+            tx_out_reg       <= codec_tx_next_line(codec_mode, sbit, tx_nrzi_state);
             if (codec_mode == cw_pkg::CODEC_NRZI) begin
-              tx_nrzi_state <= codec_tx_next_line(codec_mode, ~stuff_pol, tx_nrzi_state);
+              tx_nrzi_state <= codec_tx_next_line(codec_mode, sbit, tx_nrzi_state);
             end
             tx_acc    <= tx_step_m1_q;
             tx_tick_q <= (tx_step_m1_q[15:4] == 12'd0);
@@ -232,13 +239,32 @@ module cw_front_end (
             tx_tick_q     <= (bit_period_m1_q[15:4] == 12'd0);
             tx_state      <= TX_EOP;
           end else if (tx_valid) begin
-            // Update bit stuffer counter
-            if ((stuff_n != 3'd0) && (tx_bit == stuff_pol)) begin
-              if ((tx_stuff_cnt + 3'd1) == stuff_n) begin
-                tx_stuff_cnt     <= 3'd0;
-                tx_stuff_pending <= 1'b1;
+            // Update bit stuffer counter (single-polarity USB/HDLC or dual-polarity CAN)
+            if (stuff_n != 3'd0) begin
+              if (stuff_both_pol) begin
+                tx_stuff_last_q <= tx_bit;
+                if ((tx_stuff_cnt != 3'd0) && (tx_bit == tx_stuff_last_q)) begin
+                  if ((tx_stuff_cnt + 3'd1) == stuff_n) begin
+                    tx_stuff_cnt     <= 3'd0;
+                    tx_stuff_pending <= 1'b1;
+                  end else begin
+                    tx_stuff_cnt <= tx_stuff_cnt + 3'd1;
+                  end
+                end else if (stuff_n == 3'd1) begin
+                  tx_stuff_cnt     <= 3'd0;
+                  tx_stuff_pending <= 1'b1;
+                end else begin
+                  tx_stuff_cnt <= 3'd1;
+                end
+              end else if (tx_bit == stuff_pol) begin
+                if ((tx_stuff_cnt + 3'd1) == stuff_n) begin
+                  tx_stuff_cnt     <= 3'd0;
+                  tx_stuff_pending <= 1'b1;
+                end else begin
+                  tx_stuff_cnt <= tx_stuff_cnt + 3'd1;
+                end
               end else begin
-                tx_stuff_cnt <= tx_stuff_cnt + 3'd1;
+                tx_stuff_cnt <= 3'd0;
               end
             end else begin
               tx_stuff_cnt <= 3'd0;
@@ -272,12 +298,15 @@ module cw_front_end (
           if (tx_tick_q) begin
             // Emit any pending stuff bit before EOP or next data bit (USB 2.0)
             if (tx_stuff_pending) begin
+              logic sbit;
+              sbit             = stuff_both_pol ? ~tx_stuff_last_q : ~stuff_pol;
               tx_stuff_pending <= 1'b0;
-              tx_stuff_cnt     <= 3'd0;
-              tx_cur_bit       <= ~stuff_pol;
-              tx_out_reg       <= codec_tx_next_line(codec_mode, ~stuff_pol, tx_nrzi_state);
+              tx_stuff_last_q  <= sbit;
+              tx_stuff_cnt     <= (stuff_both_pol && (stuff_n > 3'd1)) ? 3'd1 : 3'd0;
+              tx_cur_bit       <= sbit;
+              tx_out_reg       <= codec_tx_next_line(codec_mode, sbit, tx_nrzi_state);
               if (codec_mode == cw_pkg::CODEC_NRZI) begin
-                tx_nrzi_state <= codec_tx_next_line(codec_mode, ~stuff_pol, tx_nrzi_state);
+                tx_nrzi_state <= codec_tx_next_line(codec_mode, sbit, tx_nrzi_state);
               end
               tx_acc    <= tx_acc_reload;
               tx_tick_q <= (tx_acc_reload[15:4] == 12'd0);
@@ -290,12 +319,31 @@ module cw_front_end (
               tx_tick_q     <= (tx_acc_reload_full[15:4] == 12'd0);
               tx_state      <= TX_EOP;
             end else if (tx_valid) begin
-              if ((stuff_n != 3'd0) && (tx_bit == stuff_pol)) begin
-                if ((tx_stuff_cnt + 3'd1) == stuff_n) begin
-                  tx_stuff_cnt     <= 3'd0;
-                  tx_stuff_pending <= 1'b1;
+              if (stuff_n != 3'd0) begin
+                if (stuff_both_pol) begin
+                  tx_stuff_last_q <= tx_bit;
+                  if ((tx_stuff_cnt != 3'd0) && (tx_bit == tx_stuff_last_q)) begin
+                    if ((tx_stuff_cnt + 3'd1) == stuff_n) begin
+                      tx_stuff_cnt     <= 3'd0;
+                      tx_stuff_pending <= 1'b1;
+                    end else begin
+                      tx_stuff_cnt <= tx_stuff_cnt + 3'd1;
+                    end
+                  end else if (stuff_n == 3'd1) begin
+                    tx_stuff_cnt     <= 3'd0;
+                    tx_stuff_pending <= 1'b1;
+                  end else begin
+                    tx_stuff_cnt <= 3'd1;
+                  end
+                end else if (tx_bit == stuff_pol) begin
+                  if ((tx_stuff_cnt + 3'd1) == stuff_n) begin
+                    tx_stuff_cnt     <= 3'd0;
+                    tx_stuff_pending <= 1'b1;
+                  end else begin
+                    tx_stuff_cnt <= tx_stuff_cnt + 3'd1;
+                  end
                 end else begin
-                  tx_stuff_cnt <= tx_stuff_cnt + 3'd1;
+                  tx_stuff_cnt <= 3'd0;
                 end
               end else begin
                 tx_stuff_cnt <= 3'd0;
@@ -427,6 +475,7 @@ module cw_front_end (
   logic        rx_manch_bit0_q;
   logic        rx_nrzi_prev;
   logic [2:0]  rx_stuff_cnt;
+  logic        rx_stuff_last_q;
   logic [2:0]  rx_bit_cnt;
   logic [6:0]  rx_byte_shift_q;
   logic [1:0]  rx_good_cnt;
@@ -515,6 +564,7 @@ module cw_front_end (
       rx_manch_bit0_q <= 1'b0;
       rx_nrzi_prev    <= 1'b1;
       rx_stuff_cnt    <= 3'd0;
+      rx_stuff_last_q <= 1'b0;
       rx_bit_cnt      <= 3'd0;
       rx_byte_shift_q <= 7'd0;
       rx_good_cnt     <= 2'd0;
@@ -555,6 +605,7 @@ module cw_front_end (
         rx_manch_bit0_q <= 1'b0;
         rx_nrzi_prev    <= rx_bit_raw;
         rx_stuff_cnt    <= 3'd0;
+        rx_stuff_last_q <= 1'b0;
         rx_bit_cnt      <= 3'd0;
         rx_byte_shift_q <= 7'd0;
         rx_good_cnt     <= 2'd0;
@@ -578,6 +629,7 @@ module cw_front_end (
           rx_manch_pend_q <= 1'b0;
           rx_phase        <= 17'd0;
           rx_stuff_cnt    <= 3'd0;
+          rx_stuff_last_q <= 1'b0;
           rx_bit_cnt      <= 3'd0;
           rx_byte_shift_q <= 7'd0;
           rx_good_cnt     <= 2'd0;
@@ -723,15 +775,29 @@ module cw_front_end (
         // -----------------------------------------------------------------
         if (rx_raw_bit_ev) begin
           if ((stuff_n != 3'd0) && (rx_stuff_cnt == stuff_n)) begin
-            // Expect stuffed bit (~stuff_pol); strip from data stream
-            rx_stuff_cnt <= 3'd0;
-            if (rx_raw_bit_val != ~stuff_pol) begin
+            // Expect stuffed complement bit; strip from data stream.
+            // In ISO 11898 CAN dual-polarity mode, the stuff bit itself counts
+            // as bit 1 of a run of the opposite polarity.
+            rx_stuff_last_q <= rx_raw_bit_val;
+            rx_stuff_cnt    <= (stuff_both_pol && (stuff_n > 3'd1)) ? 3'd1 : 3'd0;
+            if (rx_raw_bit_val != (stuff_both_pol ? ~rx_stuff_last_q : ~stuff_pol)) begin
               stuff_err <= 1'b1;
             end
           end else begin
             // Update consecutive match-bit count
-            if ((stuff_n != 3'd0) && (rx_raw_bit_val == stuff_pol)) begin
-              rx_stuff_cnt <= rx_stuff_cnt + 3'd1;
+            if (stuff_n != 3'd0) begin
+              if (stuff_both_pol) begin
+                rx_stuff_last_q <= rx_raw_bit_val;
+                if ((rx_stuff_cnt != 3'd0) && (rx_raw_bit_val == rx_stuff_last_q)) begin
+                  rx_stuff_cnt <= rx_stuff_cnt + 3'd1;
+                end else begin
+                  rx_stuff_cnt <= 3'd1;
+                end
+              end else if (rx_raw_bit_val == stuff_pol) begin
+                rx_stuff_cnt <= rx_stuff_cnt + 3'd1;
+              end else begin
+                rx_stuff_cnt <= 3'd0;
+              end
             end else begin
               rx_stuff_cnt <= 3'd0;
             end

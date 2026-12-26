@@ -76,6 +76,8 @@ module cw_sm_barrel #(
   // Front-end slice interfaces
   input  logic [7:0]             fe_events0,       fe_events1,
   input  logic [7:0]             fe_rx_data0,      fe_rx_data1,
+  input  logic                   fe_rx_bit0,       fe_rx_bit1,
+  input  logic                   fe_dpll_unlock0,  fe_dpll_unlock1,
   output logic                   fe_tx_valid0,     fe_tx_valid1,
   output logic [7:0]             fe_tx_data0,      fe_tx_data1,
   output logic                   fe_tx_bit_we0,    fe_tx_bit_we1,
@@ -89,6 +91,8 @@ module cw_sm_barrel #(
   output logic                   crc_wr0,          crc_wr1,
   output logic [7:0]             crc_wdata0,       crc_wdata1,
   output logic                   crc_rst0,         crc_rst1,
+  output logic                   crc_sel_we,
+  output logic                   crc_sel_hi,
 
   // CSR writeback for SET JMP_BASE_LO
   output logic                   jmp_base_we0,     jmp_base_we1,
@@ -225,7 +229,7 @@ module cw_sm_barrel #(
   wire        ex_fe_tx_valid, ex_fe_tx_bit_we, ex_fe_tx_bit_val;
   wire [7:0]  ex_fe_tx_data;
   wire        ex_fe_flush, ex_fe_eop, ex_fe_clr_err;
-  wire        ex_crc_wr, ex_crc_rst;
+  wire        ex_crc_wr, ex_crc_rst, ex_crc_sel_we, ex_crc_sel_hi;
   wire [7:0]  ex_crc_wdata;
   wire        ex_jmp_base_we;
   wire [4:0]  ex_jmp_base_wd;
@@ -273,6 +277,8 @@ module cw_sm_barrel #(
     .irq_clr          (ex_irq_clr),
     .fe_events        (act_sm ? fe_events1_eff    : fe_events0_eff),
     .fe_rx_data       (act_sm ? fe_rx_data1       : fe_rx_data0),
+    .fe_rx_bit        (act_sm ? fe_rx_bit1        : fe_rx_bit0),
+    .fe_dpll_unlock   (act_sm ? fe_dpll_unlock1   : fe_dpll_unlock0),
     .fe_ev_consume    (ex_fe_ev_consume),
     .fe_tx_valid      (ex_fe_tx_valid),
     .fe_tx_data       (ex_fe_tx_data),
@@ -285,6 +291,8 @@ module cw_sm_barrel #(
     .crc_wr           (ex_crc_wr),
     .crc_wdata        (ex_crc_wdata),
     .crc_rst          (ex_crc_rst),
+    .crc_sel_we       (ex_crc_sel_we),
+    .crc_sel_hi       (ex_crc_sel_hi),
     .jmp_base_we      (ex_jmp_base_we),
     .jmp_base_wdata   (ex_jmp_base_wd),
     .stalled_out      (ex_stalled)
@@ -338,6 +346,8 @@ module cw_sm_barrel #(
   assign crc_wdata1     = ex_crc_wdata;
   assign crc_rst0       = sel0 && ex_crc_rst;
   assign crc_rst1       = sel1 && ex_crc_rst;
+  assign crc_sel_we     = (sel0 || sel1) && ex_crc_sel_we;
+  assign crc_sel_hi     = ex_crc_sel_hi;
 
   assign jmp_base_we0   = sel0 && ex_jmp_base_we;
   assign jmp_base_we1   = sel1 && ex_jmp_base_we;

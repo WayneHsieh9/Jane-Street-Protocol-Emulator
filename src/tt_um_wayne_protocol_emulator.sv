@@ -152,6 +152,7 @@ module tt_um_wayne_protocol_emulator (
   logic        cfg_dpll_en_q      [NUM_SM];
   logic [2:0]  cfg_stuff_n_q      [NUM_SM];
   logic        cfg_stuff_pol_q    [NUM_SM];
+  logic        cfg_stuff_both_q   [NUM_SM];
   logic [2:0]  cfg_dpll_gain_q    [NUM_SM];
   logic [15:0] cfg_fe_period_q    [NUM_SM];
   logic [3:0]  cfg_fe_out_pin_q   [NUM_SM];
@@ -242,6 +243,7 @@ module tt_um_wayne_protocol_emulator (
   logic                   sm_crc_wr      [NUM_SM];
   logic [7:0]             sm_crc_wdata   [NUM_SM];
   logic                   sm_crc_rst     [NUM_SM];
+  logic                   sm_crc_sel_we, sm_crc_sel_hi, crc_hi_sel_q;
   logic [31:0]            crc_result, crc_raw;
 
   logic [15:0]            sm_pin_out_val [NUM_SM];
@@ -264,6 +266,7 @@ module tt_um_wayne_protocol_emulator (
       glb_irq_q        <= 8'h00;
       glb_loop_map_q   <= 8'h00;
       glb_slot_wheel_q <= 8'h8A; // auto_skip=1, wheel=[SM0, SM1, SM0, SM1]
+      crc_hi_sel_q     <= 1'b0;
       for (si = 0; si < NUM_SM; si = si + 1) begin
         cfg_clkdiv_q[si]       <= 16'd0;
         cfg_in_base_q[si]      <= 4'd0;
@@ -292,6 +295,7 @@ module tt_um_wayne_protocol_emulator (
         cfg_dpll_en_q[si]      <= 1'b0;
         cfg_stuff_n_q[si]      <= 3'd0;
         cfg_stuff_pol_q[si]    <= 1'b1;
+        cfg_stuff_both_q[si]   <= 1'b0;
         cfg_dpll_gain_q[si]    <= 3'd2;
         cfg_fe_period_q[si]    <= 16'h0280; // 40.0 cyc/bit default
         cfg_fe_out_pin_q[si]   <= 4'd0;
@@ -306,6 +310,13 @@ module tt_um_wayne_protocol_emulator (
       if (host_ctrl_wr) begin
         // CTRL[1:0] updates SM run mask (keep loopback & uo0_as_proto intact)
         glb_ctrl_q[1:0] <= host_ctrl_flags[1:0];
+      end
+
+      // CRC upper/lower 16-bit window selector (CTRL_CRC_SEL_LO/HI)
+      if (soft_rst_pulse || sm_crc_rst[0] || sm_crc_rst[1]) begin
+        crc_hi_sel_q <= 1'b0;
+      end else if (sm_crc_sel_we) begin
+        crc_hi_sel_q <= sm_crc_sel_hi;
       end
 
       // SM SET JMP_BASE_LO writeback
@@ -366,9 +377,10 @@ module tt_um_wayne_protocol_emulator (
                   cfg_dpll_en_q[idx]    <= host_csr_wdata[7];
                 end
                 4'hB: begin
-                  cfg_stuff_n_q[idx]   <= host_csr_wdata[2:0];
-                  cfg_stuff_pol_q[idx] <= host_csr_wdata[3];
-                  cfg_dpll_gain_q[idx] <= host_csr_wdata[6:4];
+                  cfg_stuff_n_q[idx]    <= host_csr_wdata[2:0];
+                  cfg_stuff_pol_q[idx]  <= host_csr_wdata[3];
+                  cfg_dpll_gain_q[idx]  <= host_csr_wdata[6:4];
+                  cfg_stuff_both_q[idx] <= host_csr_wdata[7];
                 end
                 4'hC: cfg_fe_period_q[idx][7:0]  <= host_csr_wdata;
                 4'hD: cfg_fe_period_q[idx][15:8] <= host_csr_wdata;
@@ -428,7 +440,7 @@ module tt_um_wayne_protocol_emulator (
             4'hA: host_csr_rdata = {cfg_dpll_en_q[idx], cfg_fe_rx_en_q[idx], cfg_fe_tx_en_q[idx],
                                     cfg_inv_rx_q[idx], cfg_inv_tx_q[idx], cfg_diff_en_q[idx],
                                     cfg_codec_mode_q[idx]};
-            4'hB: host_csr_rdata = {1'b0, cfg_dpll_gain_q[idx], cfg_stuff_pol_q[idx], cfg_stuff_n_q[idx]};
+            4'hB: host_csr_rdata = {cfg_stuff_both_q[idx], cfg_dpll_gain_q[idx], cfg_stuff_pol_q[idx], cfg_stuff_n_q[idx]};
             4'hC: host_csr_rdata = cfg_fe_period_q[idx][7:0];
             4'hD: host_csr_rdata = cfg_fe_period_q[idx][15:8];
             4'hE: host_csr_rdata = {cfg_fe_in_pin_q[idx], cfg_fe_out_pin_q[idx]};
@@ -637,6 +649,7 @@ module tt_um_wayne_protocol_emulator (
         .dpll_en        (cfg_dpll_en_q[g]),
         .stuff_n        (cfg_stuff_n_q[g]),
         .stuff_pol      (cfg_stuff_pol_q[g]),
+        .stuff_both_pol (cfg_stuff_both_q[g]),
         .dpll_gain      (cfg_dpll_gain_q[g]),
         .fe_period_q8_4 (cfg_fe_period_q[g]),
         .clr_err        (sm_fe_clr_err[g] | soft_rst_pulse),
@@ -730,6 +743,8 @@ module tt_um_wayne_protocol_emulator (
     .irq_clr0          (sm_irq_clr[0]),         .irq_clr1          (sm_irq_clr[1]),
     .fe_events0        (fe_events[0]),          .fe_events1        (fe_events[1]),
     .fe_rx_data0       (sm_fe_rx_data_arr[0]),  .fe_rx_data1       (sm_fe_rx_data_arr[1]),
+    .fe_rx_bit0        (fe_rx_bit[0]),          .fe_rx_bit1        (fe_rx_bit[1]),
+    .fe_dpll_unlock0   (fe_dpll_unlock[0]),     .fe_dpll_unlock1   (fe_dpll_unlock[1]),
     .fe_tx_valid0      (sm_fe_tx_valid[0]),     .fe_tx_valid1      (sm_fe_tx_valid[1]),
     .fe_tx_data0       (sm_fe_tx_data[0]),      .fe_tx_data1       (sm_fe_tx_data[1]),
     .fe_tx_bit_we0     (sm_fe_tx_bit_we[0]),    .fe_tx_bit_we1     (sm_fe_tx_bit_we[1]),
@@ -737,10 +752,11 @@ module tt_um_wayne_protocol_emulator (
     .fe_flush0         (sm_fe_flush[0]),        .fe_flush1         (sm_fe_flush[1]),
     .fe_eop0           (sm_fe_eop[0]),          .fe_eop1           (sm_fe_eop[1]),
     .fe_clr_err0       (sm_fe_clr_err[0]),      .fe_clr_err1       (sm_fe_clr_err[1]),
-    .crc_lo            (crc_result[15:0]),
+    .crc_lo            (crc_hi_sel_q ? crc_result[31:16] : crc_result[15:0]),
     .crc_wr0           (sm_crc_wr[0]),          .crc_wr1           (sm_crc_wr[1]),
     .crc_wdata0        (sm_crc_wdata[0]),       .crc_wdata1        (sm_crc_wdata[1]),
     .crc_rst0          (sm_crc_rst[0]),         .crc_rst1          (sm_crc_rst[1]),
+    .crc_sel_we        (sm_crc_sel_we),         .crc_sel_hi        (sm_crc_sel_hi),
     .jmp_base_we0      (sm_jmp_base_we[0]),     .jmp_base_we1      (sm_jmp_base_we[1]),
     .jmp_base_wd0      (sm_jmp_base_wd[0]),     .jmp_base_wd1      (sm_jmp_base_wd[1]),
     .pc_out0           (sm_pc_out[0]),          .pc_out1           (sm_pc_out[1]),
@@ -761,11 +777,9 @@ module tt_um_wayne_protocol_emulator (
   wire _unused = &{ena, ui_in[3], host_csr_rd, host_ctrl_flags[7:5],
                    host_imem_gnt, host_imem_rvalid, sm_imem_gnt, sm_imem_rvalid,
                    glb_slot_wheel_q[6:4], barrel_active_sm,
-                   crc_result[31:16], crc_raw,
                    sm_stalled[0], sm_stalled[1],
-                   fe_dpll_unlock[0], fe_dpll_unlock[1],
                    fe_out_val[0], fe_out_val[1],
-                   fe_rx_bit[0], fe_rx_bit[1],
+                   crc_raw,
                    1'b0};
 
 endmodule

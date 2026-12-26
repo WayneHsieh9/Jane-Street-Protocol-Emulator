@@ -196,6 +196,8 @@ CTRL_CMDS: Dict[str, int] = {
     "TS_RST": 3,
     "TS_SNAP": 4,
     "CLR_ERR": 5,
+    "CRC_SEL_LO": 6,
+    "CRC_SEL_HI": 7,
 }
 CTRL_CMD_NAMES = {v: k for k, v in CTRL_CMDS.items()}
 
