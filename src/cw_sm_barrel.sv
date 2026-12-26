@@ -1,12 +1,12 @@
 // ChronoWire 2-Context Barrel-Threaded TDM Slot-Wheel Sequencer
-// Shares ONE cw_sm_exec combinational datapath across SM0 and SM1 contexts:
-//   - Cuts datapath logic nearly in half (~6.7K generic cells saved!)
-//   - Exposes ONE shared IMEM fetch port (sets up single-port IHP SRAM macro!)
-//   - 4-slot programmable TDM wheel (wheel_cfg[3:0], default 4'b1010 = alternating)
-//   - Real-clk-referenced clkdiv counters + auto_skip:
-//       * Single active SM gets full 60 MHz (zero wasted cycles)
-//       * Concurrent SMs with clkdiv >= 1 hit exact 60 MHz-referenced baud/SCK rates
-//       * Concurrent clkdiv == 0 SMs interleave per wheel_cfg (e.g. 30/30 or 45/15 MHz)
+// 2-stage Fetch/Execute pipeline sharing ONE cw_sm_exec combinational datapath:
+//   - Stage 1 (Fetch):  arbitrates SM0/SM1 -> single IMEM port -> ir_q/act_sm_q
+//   - Stage 2 (Exec):   runs cw_sm_exec from registered ir_q/act_sm_q -> writeback
+//   - Breaks emul_en_s -> arb -> IMEM -> exec -> FIFO critical path cleanly
+//   - Exposes ONE shared IMEM fetch port (ready for single-port IHP SRAM macro!)
+//   - Alternating 2-SM execution has ZERO pipeline bubbles (100% slot utilization)
+//   - clkdiv >= 1 has ZERO bubbles and exact (clkdiv+1)-cycle instruction spacing
+//   - Same-SM back-to-back clkdiv == 0 inserts 1 hazard bubble (30 MIPS peak/SM)
 //   - Pending single-step latches ensure CTRL[2] steps both halted SMs cleanly
 //
 // SPDX-License-Identifier: Apache-2.0
@@ -24,11 +24,9 @@ module cw_sm_barrel #(
   input  logic [3:0]             wheel_cfg,      // slot owner bit for slots 0..3
   input  logic                   auto_skip,      // yield idle/unready slot to other SM
 
-  // Dual combinational IMEM fetch ports (muxed AFTER read to hide arb latency)
-  output logic [IMEM_ADDR_W-1:0] imem_addr0,
-  input  logic [INSTR_W-1:0]     imem_rdata0,
-  output logic [IMEM_ADDR_W-1:0] imem_addr1,
-  input  logic [INSTR_W-1:0]     imem_rdata1,
+  // Single shared IMEM fetch port (ready for 1P synchronous SRAM macro)
+  output logic [IMEM_ADDR_W-1:0] imem_addr,
+  input  logic [INSTR_W-1:0]     imem_rdata,
 
   // Per-SM CSR config (SM0 = suffix 0, SM1 = suffix 1)
   input  logic [15:0]            cfg0_clkdiv,      cfg1_clkdiv,
@@ -114,6 +112,11 @@ module cw_sm_barrel #(
   // Pre-decoded (ctx*_q.clkdiv_cnt == 0) flags to keep 16-bit compare off critical path
   logic [1:0]      clkdiv_zero_q;
 
+  // Stage 1 -> Stage 2 Fetch/Execute pipeline registers
+  logic            exec_valid_q;
+  logic            act_sm_q;
+  logic [INSTR_W-1:0] ir_q;
+
   wire [7:0] fe_events0_eff = {
     fe_events0[7:2],
     fe_events0[1] | fe_rx_byte_pend_q[0],
@@ -132,53 +135,64 @@ module cw_sm_barrel #(
   assign pin_od_en0   = cfg0_od_en;
   assign pin_od_en1   = cfg1_od_en;
 
-  // Ready flags: free-running clkdiv hits 0 while enabled, OR latched single-step
+  // -------------------------------------------------------------------------
+  // Stage 1: Fetch Arbitration (single IMEM port, 1-cycle hazard guard)
+  // -------------------------------------------------------------------------
+  // Ready flags: free-running clkdiv hits 0 while enabled, OR latched single-step.
+  // Inhibit fetching SM s while Stage 2 is actively executing SM s so PC and
+  // context writeback always complete before the next fetch of the same SM.
+  wire busy0     = exec_valid_q && (act_sm_q == 1'b0);
+  wire busy1     = exec_valid_q && (act_sm_q == 1'b1);
   wire rdy0_run  = en[0] && clkdiv_zero_q[0];
   wire rdy1_run  = en[1] && clkdiv_zero_q[1];
   wire rdy0_step = !en[0] && (step_pulse || pend_step_q[0]);
   wire rdy1_step = !en[1] && (step_pulse || pend_step_q[1]);
-  wire rdy0      = rdy0_run || rdy0_step;
-  wire rdy1      = rdy1_run || rdy1_step;
+  wire rdy0      = (rdy0_run || rdy0_step) && !busy0;
+  wire rdy1      = (rdy1_run || rdy1_step) && !busy1;
 
-  // 4-slot programmable TDM arbitration
+  // 4-slot programmable TDM arbitration (Fetch stage)
   wire slot_pref = wheel_cfg[slot_q];
-  logic exec_valid;
-  logic act_sm;
+  logic fetch_valid;
+  logic fetch_sm;
 
   always_comb begin
-    exec_valid = 1'b0;
-    act_sm     = slot_pref;
+    fetch_valid = 1'b0;
+    fetch_sm    = slot_pref;
 
     if (rdy0 || rdy1) begin
       if (slot_pref == 1'b0) begin
         if (rdy0) begin
-          act_sm     = 1'b0;
-          exec_valid = 1'b1;
+          fetch_sm    = 1'b0;
+          fetch_valid = 1'b1;
         end else if (auto_skip) begin
-          act_sm     = 1'b1;
-          exec_valid = 1'b1;
+          fetch_sm    = 1'b1;
+          fetch_valid = 1'b1;
         end
       end else begin
         if (rdy1) begin
-          act_sm     = 1'b1;
-          exec_valid = 1'b1;
+          fetch_sm    = 1'b1;
+          fetch_valid = 1'b1;
         end else if (auto_skip) begin
-          act_sm     = 1'b0;
-          exec_valid = 1'b1;
+          fetch_sm    = 1'b0;
+          fetch_valid = 1'b1;
         end
       end
     end
   end
 
-  assign active_sm_out = act_sm;
+  wire fetch_sel0 = fetch_valid && !fetch_sm;
+  wire fetch_sel1 = fetch_valid &&  fetch_sm;
 
-  // Parallel IMEM fetch addresses (both PCs read in parallel with arbitration)
-  assign imem_addr0 = ctx0_q.pc;
-  assign imem_addr1 = ctx1_q.pc;
-  wire [INSTR_W-1:0] imem_rdata_mux = act_sm ? imem_rdata1 : imem_rdata0;
+  // Single shared IMEM fetch port (latched into ir_q at end of Stage 1)
+  assign imem_addr = fetch_sm ? ctx1_q.pc : ctx0_q.pc;
+
+  // Stage 2 active signals driven purely from pipeline registers
+  wire exec_valid = exec_valid_q;
+  wire act_sm     = act_sm_q;
+  assign active_sm_out = act_sm_q;
 
   // -------------------------------------------------------------------------
-  // Mux Inputs to Single Shared Execution Engine
+  // Stage 2: Mux Inputs to Single Shared Execution Engine (from registered IR)
   // -------------------------------------------------------------------------
   wire [CTX_W-1:0] ex_ctx_in  = act_sm ? ctx1_q : ctx0_q;
   logic [CTX_W-1:0] ex_ctx_out;
@@ -203,7 +217,7 @@ module cw_sm_barrel #(
     .exec_valid       (exec_valid),
     .ctx_in           (ex_ctx_in),
     .ctx_out          (ex_ctx_out),
-    .imem_rdata       (imem_rdata_mux),
+    .imem_rdata       (ir_q),
     .cfg_in_base      (act_sm ? cfg1_in_base      : cfg0_in_base),
     .cfg_out_base     (act_sm ? cfg1_out_base     : cfg0_out_base),
     .cfg_set_base     (act_sm ? cfg1_set_base     : cfg0_set_base),
@@ -325,6 +339,9 @@ module cw_sm_barrel #(
       fe_rx_byte_pend_q <= 2'b00;
       fe_rx_bit_pend_q  <= 2'b00;
       clkdiv_zero_q     <= 2'b11;
+      exec_valid_q      <= 1'b0;
+      act_sm_q          <= 1'b0;
+      ir_q              <= '0;
     end else if (soft_rst) begin
       ctx0_q            <= '0;
       ctx0_q.pc         <= cfg0_jmp_base;
@@ -335,7 +352,17 @@ module cw_sm_barrel #(
       fe_rx_byte_pend_q <= 2'b00;
       fe_rx_bit_pend_q  <= 2'b00;
       clkdiv_zero_q     <= 2'b11;
+      exec_valid_q      <= 1'b0;
+      act_sm_q          <= 1'b0;
+      ir_q              <= '0;
     end else begin
+      // Stage 1 -> Stage 2 pipeline register update
+      exec_valid_q <= fetch_valid;
+      if (fetch_valid) begin
+        act_sm_q <= fetch_sm;
+        ir_q     <= imem_rdata;
+      end
+
       // Park 4-slot wheel at slot 0 while both SMs are idle for deterministic start
       slot_q <= (en == 2'b00) ? 2'd0 : (slot_q + 2'd1);
 
@@ -346,29 +373,39 @@ module cw_sm_barrel #(
       fe_rx_bit_pend_q[0]  <= sel0 ? 1'b0 : (fe_events0[0] ? 1'b1 : fe_rx_bit_pend_q[0]);
       fe_rx_bit_pend_q[1]  <= sel1 ? 1'b0 : (fe_events1[0] ? 1'b1 : fe_rx_bit_pend_q[1]);
 
-      // Track pending single-step pulses for halted SMs
-      pend_step_q[0] <= (step_pulse && !en[0]) ? !sel0 : (sel0 ? 1'b0 : pend_step_q[0]);
-      pend_step_q[1] <= (step_pulse && !en[1]) ? !sel1 : (sel1 ? 1'b0 : pend_step_q[1]);
+      // Track pending single-step pulses for halted SMs (consumed at Fetch)
+      pend_step_q[0] <= (step_pulse && !en[0]) ? !fetch_sel0 : (fetch_sel0 ? 1'b0 : pend_step_q[0]);
+      pend_step_q[1] <= (step_pulse && !en[1]) ? !fetch_sel1 : (fetch_sel1 ? 1'b0 : pend_step_q[1]);
 
-      // Context 0 update
+      // Context 0 update (clkdiv owned by Fetch/countdown; datapath by Execute)
       if (sel0) begin
         ctx0_q            <= ex_ctx_out_s;
+        ctx0_q.clkdiv_cnt <= ctx0_q.clkdiv_cnt;
+      end else if (en[0] && !clkdiv_zero_q[0]) begin
+        ctx0_q.ts_cnt <= ctx0_q.ts_cnt + 16'd1;
+      end
+
+      if (fetch_sel0) begin
         ctx0_q.clkdiv_cnt <= cfg0_clkdiv;
         clkdiv_zero_q[0]  <= (cfg0_clkdiv == 16'd0);
       end else if (en[0] && !clkdiv_zero_q[0]) begin
         ctx0_q.clkdiv_cnt <= ctx0_q.clkdiv_cnt - 16'd1;
-        ctx0_q.ts_cnt     <= ctx0_q.ts_cnt + 16'd1;
         clkdiv_zero_q[0]  <= (ctx0_q.clkdiv_cnt == 16'd1);
       end
 
-      // Context 1 update
+      // Context 1 update (clkdiv owned by Fetch/countdown; datapath by Execute)
       if (sel1) begin
         ctx1_q            <= ex_ctx_out_s;
+        ctx1_q.clkdiv_cnt <= ctx1_q.clkdiv_cnt;
+      end else if (en[1] && !clkdiv_zero_q[1]) begin
+        ctx1_q.ts_cnt <= ctx1_q.ts_cnt + 16'd1;
+      end
+
+      if (fetch_sel1) begin
         ctx1_q.clkdiv_cnt <= cfg1_clkdiv;
         clkdiv_zero_q[1]  <= (cfg1_clkdiv == 16'd0);
       end else if (en[1] && !clkdiv_zero_q[1]) begin
         ctx1_q.clkdiv_cnt <= ctx1_q.clkdiv_cnt - 16'd1;
-        ctx1_q.ts_cnt     <= ctx1_q.ts_cnt + 16'd1;
         clkdiv_zero_q[1]  <= (ctx1_q.clkdiv_cnt == 16'd1);
       end
     end

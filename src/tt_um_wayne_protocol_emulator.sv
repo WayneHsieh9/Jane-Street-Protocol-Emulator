@@ -78,11 +78,11 @@ module tt_um_wayne_protocol_emulator (
   );
 
   // =========================================================================
-  // Shared IMEM (FF-first 64x16 instance, no reset; dual read ports let
-  // SM0/SM1 fetch in parallel with barrel arbitration to cut critical path)
+  // Shared IMEM (FF-first 64x16 instance, no reset; single active SM fetch
+  // port registered into ir_q for 2-stage Fetch/Execute & SRAM macro readiness)
   // =========================================================================
-  logic [IMEM_ADDR_W-1:0] barrel_imem_addr0, barrel_imem_addr1;
-  logic [INSTR_W-1:0]     barrel_imem_rdata0, barrel_imem_rdata1;
+  logic [IMEM_ADDR_W-1:0] barrel_imem_addr;
+  logic [INSTR_W-1:0]     barrel_imem_rdata, unused_sm1_rdata;
   logic [7:0]             glb_slot_wheel_q; // [3:0] wheel_cfg, [7] auto_skip
 
   cw_imem #(
@@ -97,10 +97,10 @@ module tt_um_wayne_protocol_emulator (
     .host_addr  (host_imem_addr[5:0]),
     .host_wdata (host_imem_wdata),
     .host_rdata (host_imem_rdata),
-    .sm0_addr   (barrel_imem_addr0[5:0]),
-    .sm0_rdata  (barrel_imem_rdata0),
-    .sm1_addr   (barrel_imem_addr1[5:0]),
-    .sm1_rdata  (barrel_imem_rdata1)
+    .sm0_addr   (barrel_imem_addr[5:0]),
+    .sm0_rdata  (barrel_imem_rdata),
+    .sm1_addr   (6'd0),
+    .sm1_rdata  (unused_sm1_rdata)
   );
 
   // =========================================================================
@@ -168,13 +168,19 @@ module tt_um_wayne_protocol_emulator (
     end
   end
 
-  // Synchronize external emul_en input
+  // Synchronize external emul_en input and pre-register per-SM run enables
   logic [1:0] emul_en_sync_q;
+  logic [1:0] sm_en_q;
   always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) emul_en_sync_q <= 2'b00;
-    else        emul_en_sync_q <= {emul_en_sync_q[0], ui_in[4]};
+    if (!rst_n) begin
+      emul_en_sync_q <= 2'b00;
+      sm_en_q        <= 2'b00;
+    end else begin
+      emul_en_sync_q <= {emul_en_sync_q[0], ui_in[4]};
+      sm_en_q        <= {glb_ctrl_q[1] & emul_en_sync_q[1],
+                         glb_ctrl_q[0] & emul_en_sync_q[1]};
+    end
   end
-  wire emul_en_s = emul_en_sync_q[1];
 
   // Signals from SMs, FIFOs, and front-end slices
   logic [IMEM_ADDR_W-1:0] sm_pc_out      [NUM_SM];
@@ -652,14 +658,12 @@ module tt_um_wayne_protocol_emulator (
     .clk               (clk),
     .rst_n             (rst_n),
     .soft_rst          (soft_rst_pulse),
-    .en                ({glb_ctrl_q[1] & emul_en_s, glb_ctrl_q[0] & emul_en_s}),
+    .en                (sm_en_q),
     .step_pulse        (step_pulse),
     .wheel_cfg         (glb_slot_wheel_q[3:0]),
     .auto_skip         (glb_slot_wheel_q[7]),
-    .imem_addr0        (barrel_imem_addr0),
-    .imem_rdata0       (barrel_imem_rdata0),
-    .imem_addr1        (barrel_imem_addr1),
-    .imem_rdata1       (barrel_imem_rdata1),
+    .imem_addr         (barrel_imem_addr),
+    .imem_rdata        (barrel_imem_rdata),
     .cfg0_clkdiv       (cfg_clkdiv_q[0]),       .cfg1_clkdiv       (cfg_clkdiv_q[1]),
     .cfg0_in_base      (cfg_in_base_q[0]),      .cfg1_in_base      (cfg_in_base_q[1]),
     .cfg0_out_base     (cfg_out_base_q[0]),     .cfg1_out_base     (cfg_out_base_q[1]),
@@ -725,7 +729,7 @@ module tt_um_wayne_protocol_emulator (
 
   // Unused inputs / signals tie-off to prevent lint warnings
   wire _unused = &{ena, ui_in[3], host_csr_rd, host_ctrl_flags[7:5],
-                   host_imem_addr[6], barrel_imem_addr0[6], barrel_imem_addr1[6],
+                   host_imem_addr[6], barrel_imem_addr[6], unused_sm1_rdata,
                    glb_slot_wheel_q[6:4], barrel_active_sm,
                    crc_result[31:16], crc_raw,
                    sm_stalled[0], sm_stalled[1],
