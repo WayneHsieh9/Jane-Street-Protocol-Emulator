@@ -61,6 +61,7 @@ module cw_sm_exec #(
   // Front-end slice interface
   input  logic [7:0]             fe_events,
   input  logic [7:0]             fe_rx_data,
+  output logic [7:0]             fe_ev_consume,
   output logic                   fe_tx_valid,
   output logic [7:0]             fe_tx_data,
   output logic                   fe_tx_bit_we,
@@ -227,6 +228,7 @@ module cw_sm_exec #(
     irq_set          = 8'd0;
     irq_clr          = 8'd0;
 
+    fe_ev_consume    = 8'd0;
     fe_tx_valid      = 1'b0;
     fe_tx_data       = 8'd0;
     fe_tx_bit_we     = 1'b0;
@@ -688,6 +690,12 @@ module cw_sm_exec #(
         if (stall) begin
           stalled_out = 1'b1;
         end else begin
+          // Consume latched FE event pulses only when actually observed/read
+          if ((opcode == cw_pkg::OP_WAIT) && (operands[6:5] == cw_pkg::WAIT_FE) && operands[7]) begin
+            fe_ev_consume[operands[2:0]] = 1'b1;
+          end else if ((opcode == cw_pkg::OP_IN) && (operands[7:5] == cw_pkg::IN_FE_RX)) begin
+            fe_ev_consume[cw_pkg::FE_EV_RX_BYTE] = 1'b1;
+          end
           ctx_d.delay_cnt = delay_val;
           ctx_d.pc        = pc_override ? next_pc_override : next_pc_seq;
         end

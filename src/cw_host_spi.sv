@@ -54,6 +54,7 @@ module cw_host_spi #(
   output logic                   rx_pop,
   output logic                   rx_sm,
   input  logic [7:0]             rx_rdata,
+  input  logic                   rx_empty,
 
   // Shared CRC/LFSR 32-bit R/W interface (combinational rdata)
   output logic                   crc_wr,
@@ -148,7 +149,7 @@ module cw_host_spi #(
         RD_IMEM_HI: rd_byte_comb = imem_rdata[15:8];
         RD_IMEM_LO: rd_byte_comb = word_buf_q[7:0];
         RD_CSR:     rd_byte_comb = csr_rdata;
-        RD_RX_FIFO: rd_byte_comb = rx_rdata;
+        RD_RX_FIFO: rd_byte_comb = rx_empty ? 8'h00 : rx_rdata;
         RD_CRC_B3:  rd_byte_comb = crc_rdata[31:24];
         RD_CRC_B2:  rd_byte_comb = word_buf_q[23:16];
         RD_CRC_B1:  rd_byte_comb = word_buf_q[15:8];
@@ -230,7 +231,7 @@ module cw_host_spi #(
               RD_IMEM_HI: word_buf_q[15:0] <= imem_rdata;
               RD_CRC_B3:  word_buf_q       <= crc_rdata;
               RD_CSR:     csr_rd           <= 1'b1;
-              RD_RX_FIFO: rx_pop_armed_q   <= 1'b1;
+              RD_RX_FIFO: rx_pop_armed_q   <= !rx_empty;
               default:    ;
             endcase
           end

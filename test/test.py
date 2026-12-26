@@ -509,21 +509,26 @@ async def test_ws2812b_tx(dut):
     pulses_h = []
     pulses_l = []
 
-    async def capture_pulses():
+    async def capture_pulses(max_cycles: int = 5000):
+        waited = 0
         # Wait for first rising edge
         while ((int(dut.uo_out.value) >> 1) & 1) == 0:
             await ClockCycles(dut.clk, 1)
+            waited += 1
+            assert waited < max_cycles, "Timeout waiting for WS2812B first rising edge"
         for bit_idx in range(8):
             h = 0
             while ((int(dut.uo_out.value) >> 1) & 1) == 1:
                 h += 1
                 await ClockCycles(dut.clk, 1)
+                assert h < max_cycles, f"Timeout waiting for WS2812B falling edge on bit {bit_idx}"
             pulses_h.append(h)
             if bit_idx < 7:
                 l = 0
                 while ((int(dut.uo_out.value) >> 1) & 1) == 0:
                     l += 1
                     await ClockCycles(dut.clk, 1)
+                    assert l < max_cycles, f"Timeout waiting for WS2812B rising edge on bit {bit_idx}"
                 pulses_l.append(l)
 
     cap_task = cocotb.start_soon(capture_pulses())
@@ -823,3 +828,511 @@ async def test_eth_10baset_fe_loopback(dut):
         f"PASS: 10BASE-T (10 Mbps, Manchester 3/6 cyc edges + DPLL) rx={[hex(x) for x in got]}, "
         f"runs={set(halfbit_runs)}!"
     )
+
+
+@cocotb.test()
+async def test_fe_single_ended_tx(dut):
+    """Regression test: single-ended FE TX (diff_en=0, od_en=0) must drive fe_out_dp, not fe_out_val."""
+    host = await reset_and_init(dut)
+
+    fe_se_asm = """
+    .program fe_se_tx
+    .sideset 0
+        CTRL FE_FLUSH
+        PULL BLOCK
+    bit_loop:
+        OUT FE_TX, 1
+        JMP !OSRE bit_loop
+    done:
+        JMP done
+    """
+    prog = assemble(fe_se_asm)
+    await host.write_imem(0, prog.words)
+
+    await host.load_sm_config(0, {
+        "clkdiv": 0,
+        "out_right": 1,
+        "wrap_bot": prog.wrap_bot,
+        "wrap_top": prog.wrap_top,
+        "jmp_base": 0,
+        "codec_mode": 0,        # RAW
+        "diff_en": 0,           # single-ended!
+        "od_en": 0,
+        "fe_tx_en": 1,
+        "fe_rx_en": 0,
+        "dpll_en": 0,
+        "stuff_n": 0,
+        "fe_period_q8_4": 0x00A0,  # 10.0 cyc/bit
+        "fe_out_pin": 9,        # uo_out[1]
+    })
+
+    # Verify TX byte 0x55 toggles uo_out[1] both LOW and HIGH (old bug stuck HIGH at fe_out_val=1)
+    seen_low = 0
+    seen_high = 0
+    transitions = 0
+    stop_mon = False
+
+    async def monitor_pin():
+        nonlocal seen_low, seen_high, transitions
+        prev = (int(dut.uo_out.value) >> 1) & 1
+        while not stop_mon:
+            cur = (int(dut.uo_out.value) >> 1) & 1
+            if cur == 0:
+                seen_low += 1
+            else:
+                seen_high += 1
+            if cur != prev:
+                transitions += 1
+                prev = cur
+            await ClockCycles(dut.clk, 1)
+
+    await host.push_tx(0, [0x55])  # LSB-first: 1,0,1,0,1,0,1,0
+    mon_task = cocotb.start_soon(monitor_pin())
+    await host.ctrl(0x01)
+    await ClockCycles(dut.clk, 200)
+    stop_mon = True
+    await mon_task
+
+    assert seen_low >= 30, f"Single-ended FE TX never drove LOW (seen_low={seen_low}, seen_high={seen_high})"
+    assert seen_high >= 30, f"Single-ended FE TX never drove HIGH (seen_low={seen_low}, seen_high={seen_high})"
+    assert transitions >= 6, f"Single-ended FE TX expected >=6 transitions for 0x55, got {transitions}"
+    dut._log.info(
+        f"PASS: Single-ended FE TX drove uo_out[1] cleanly (low={seen_low}, high={seen_high}, edges={transitions})!"
+    )
+
+
+@cocotb.test()
+async def test_audit_fe_event_latch_and_rx_hold(dut):
+    """Regression (C1, H2, H5): FE RX byte/EOP pulses stay latched across delays & rx_byte holds."""
+    host = await reset_and_init(dut)
+
+    # SM0: burn ~42 real cycles (21 slots x 2 TDM) in non-WAIT delay so byte 0
+    # finishes (~34 cyc) AND 2 bits of byte 1 (1s) shift in before WAIT/IN FE_RX.
+    sm0_asm = """
+    .program fe_latch_rx
+    .sideset 0
+        SET X, 0 [20]
+        WAIT 1 FE RX_BYTE
+        IN FE_RX, 8
+        PUSH BLOCK
+    done:
+        JMP done
+    """
+    p0 = assemble(sm0_asm)
+    await host.write_imem(0, p0.words)
+
+    # SM1: burn cycles while SE0+J occurs, then WAIT 1 FE EOP and push marker 0x01
+    sm1_asm = """
+    .program fe_eop_latch
+    .sideset 0
+    .org 32
+    .jmp_base 32
+        SET X, 0 [20]
+        WAIT 1 FE RX_EOP
+        SET X, 1
+        IN X, 8
+        PUSH BLOCK
+    done:
+        JMP done
+    """
+    p1 = assemble(sm1_asm)
+    await host.write_imem(32, p1.words)
+
+    await host.load_sm_config(0, {
+        "clkdiv": 0,
+        "in_right": 0,
+        "wrap_bot": p0.wrap_bot,
+        "wrap_top": p0.wrap_top,
+        "jmp_base": 0,
+        "codec_mode": 0,        # RAW
+        "diff_en": 0,
+        "fe_tx_en": 0,
+        "fe_rx_en": 1,
+        "dpll_en": 0,
+        "stuff_n": 0,
+        "fe_period_q8_4": 0x0040,  # 4 cyc/bit
+        "fe_in_pin": 2,            # uio_in[2]
+    })
+    await host.load_sm_config(1, {
+        "clkdiv": 0,
+        "in_right": 0,
+        "wrap_bot": p1.wrap_bot,
+        "wrap_top": p1.wrap_top,
+        "jmp_base": 32,
+        "codec_mode": 0,        # RAW
+        "diff_en": 1,
+        "fe_tx_en": 0,
+        "fe_rx_en": 1,
+        "dpll_en": 0,
+        "stuff_n": 0,
+        "fe_period_q8_4": 0x0040,
+        "fe_in_pin": 4,         # D+=uio[4], D-=uio[5]
+    })
+
+    # Idle: uio[2]=1, uio[5:4]=01 (J)
+    dut.uio_in.value = 0x14
+    await ClockCycles(dut.clk, 4)
+    await host.ctrl(0x08)  # soft_rst
+    await host.ctrl(0x03)  # enable SM0 + SM1
+
+    # Shift 0xA5 LSB-first (1,0,1,0,0,1,0,1) on uio[2] — Wait: RAW RX starts on edge
+    # so start with 0xA4 (LSB=0) -> edge triggers rx_active cleanly!
+    # Also send 4-cycle SE0 on uio[5:4] right away while SM1 is busy in SET delay.
+    # First 4 cycles: drive bit 0 (=0) on uio[2] AND SE0 (0,0) on uio[5:4].
+    target = 0xA4
+    for i in range(8):
+        b = (target >> i) & 1
+        se0_pair = 0x00 if i == 0 else 0x10  # 4-cyc SE0 then back to J
+        dut.uio_in.value = (b << 2) | se0_pair
+        await ClockCycles(dut.clk, 4)
+
+    # Immediately drive 3 opposite-ish bits (all 1s) before SM0 finishes delay (tests H2!)
+    for _ in range(3):
+        dut.uio_in.value = (1 << 2) | 0x10
+        await ClockCycles(dut.clk, 4)
+
+    got0 = await wait_rx_bytes(host, 0, 1, timeout_cycles=400)
+    got1 = await wait_rx_bytes(host, 1, 1, timeout_cycles=400)
+    assert got0 == [target], f"C1/H2 FAIL: got {[hex(x) for x in got0]}, expected {[hex(target)]}"
+    assert got1 == [0x01], f"H5 FAIL: EOP pulse lost, got {got1}"
+    dut._log.info(f"PASS: C1/H2/H5 latch & hold (rx={hex(got0[0])}, eop={got1[0]})!")
+
+
+@cocotb.test()
+async def test_audit_internal_loopback_fe_od_diff(dut):
+    """Regression (C2, H9): internal loopback sees OD release & FE diff; pin 15 doesn't wrap."""
+    host = await reset_and_init(dut)
+
+    # Part A: Open-drain loopback SM0 -> SM1 on pin 0
+    od_tx_asm = """
+    .program od_tx
+    .sideset 0
+        SET PINDIRS, 0
+        SET PINS, 1 [15]
+        IRQ SET 0
+        WAIT 0 IRQ 0
+        SET PINS, 0 [15]
+        IRQ SET 1
+    done:
+        JMP done
+    """
+    od_rx_asm = """
+    .program od_rx
+    .sideset 0
+    .org 32
+    .jmp_base 32
+        WAIT 1 IRQ 0
+        IN PINS, 1
+        PUSH BLOCK
+        IRQ CLR 0
+        WAIT 1 IRQ 1
+        IN PINS, 1
+        PUSH BLOCK
+    done:
+        JMP done
+    """
+    p_tx = assemble(od_tx_asm)
+    p_rx = assemble(od_rx_asm)
+    await host.write_imem(0, p_tx.words)
+    await host.write_imem(32, p_rx.words)
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "set_base": 0, "set_cnt": 1, "od_en": 1,
+        "wrap_bot": p_tx.wrap_bot, "wrap_top": p_tx.wrap_top, "jmp_base": 0,
+    })
+    await host.load_sm_config(1, {
+        "clkdiv": 0, "in_base": 0, "in_right": 0,
+        "wrap_bot": p_rx.wrap_bot, "wrap_top": p_rx.wrap_top, "jmp_base": 32,
+    })
+    await host.write_csr(0x04, 0x00)  # loop_map SM0 pin 0
+    await host.write_csr(0x00, 0x10)  # GLB_CTRL[4]=1 (loop SM0 -> SM1)
+    dut.uio_in.value = 0x00           # external pin held low so only internal OD loopback yields 1!
+    await host.ctrl(0x08)
+    await host.ctrl(0x03)
+    got_od = await wait_rx_bytes(host, 1, 2, timeout_cycles=500)
+    assert got_od == [1, 0], f"C2 OD loopback FAIL: got {got_od}, expected [1, 0]"
+
+    # Part B: Differential FE TX -> RX pure internal loopback (no external wire loop)
+    fe_tx_asm = """
+    .program fe_diff_tx
+    .sideset 0
+        CTRL FE_FLUSH
+        PULL BLOCK
+    bl:
+        OUT FE_TX, 1
+        JMP !OSRE bl
+    done:
+        JMP done
+    """
+    fe_rx_asm = """
+    .program fe_diff_rx
+    .sideset 0
+    .org 32
+    .jmp_base 32
+        WAIT 1 FE RX_BYTE
+        IN FE_RX, 8
+        PUSH BLOCK
+    done:
+        JMP done
+    """
+    pf_tx = assemble(fe_tx_asm)
+    pf_rx = assemble(fe_rx_asm)
+    await host.write_imem(0, pf_tx.words)
+    await host.write_imem(32, pf_rx.words)
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "out_right": 1,
+        "wrap_bot": pf_tx.wrap_bot, "wrap_top": pf_tx.wrap_top, "jmp_base": 0,
+        "codec_mode": 0, "diff_en": 1, "fe_tx_en": 1, "fe_rx_en": 0,
+        "fe_period_q8_4": 0x00A0, "fe_out_pin": 2, "fe_in_pin": 2,
+    })
+    await host.load_sm_config(1, {
+        "clkdiv": 0, "in_right": 0,
+        "wrap_bot": pf_rx.wrap_bot, "wrap_top": pf_rx.wrap_top, "jmp_base": 32,
+        "codec_mode": 0, "diff_en": 1, "fe_tx_en": 0, "fe_rx_en": 1,
+        "fe_period_q8_4": 0x00A0, "fe_out_pin": 4, "fe_in_pin": 2,
+    })
+    await host.write_csr(0x04, 0x02)  # loop_map SM0 pin 2 (D+=2, D-=3)
+    await host.write_csr(0x00, 0x10)  # loop SM0 -> SM1
+    dut.uio_in.value = 0x00           # external pins stuck at 0; must NOT trigger SE0 or corrupt!
+    await host.ctrl(0x08)
+    await host.push_tx(0, [0x96])     # LSB=0 triggers clean start edge
+    await host.ctrl(0x03)
+    got_fe = await wait_rx_bytes(host, 1, 1, timeout_cycles=1000)
+    assert got_fe == [0x96], f"C2 diff FE loopback FAIL: got {[hex(x) for x in got_fe]}, expected [0x96]"
+
+    # Part C: H9 fe_out_pin=15, diff_en=1 must NOT wrap D- onto uio[0]
+    await host.ctrl(0x00)
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "out_right": 1,
+        "wrap_bot": pf_tx.wrap_bot, "wrap_top": pf_tx.wrap_top, "jmp_base": 0,
+        "codec_mode": 0, "diff_en": 1, "fe_tx_en": 1, "fe_rx_en": 0,
+        "fe_period_q8_4": 0x00A0, "fe_out_pin": 15, "fe_in_pin": 2,
+    })
+    await host.ctrl(0x08)
+    await host.push_tx(0, [0x00])  # D+=0, D- would be 1 if wrapped onto uio[0]
+    await host.ctrl(0x01)
+    await ClockCycles(dut.clk, 60)
+    assert (int(dut.uio_oe.value) & 0x01) == 0, (
+        f"H9 FAIL: fe_out_pin=15 diff_en=1 drove uio_oe[0] high ({hex(int(dut.uio_oe.value))})!"
+    )
+    assert (int(dut.uio_out.value) & 0x01) == 0, (
+        f"H9 FAIL: fe_out_pin=15 diff_en=1 wrapped D- onto uio_out[0] ({hex(int(dut.uio_out.value))})!"
+    )
+    dut._log.info("PASS: C2 (OD + diff FE internal loopback) & H9 (pin-15 no-wrap)!")
+
+
+@cocotb.test()
+async def test_audit_se0_skew_reject(dut):
+    """Regression (C3): 1-cycle D+/D- transition skew must not trigger SE0 abort or fake EOP."""
+    host = await reset_and_init(dut)
+
+    rx_asm = """
+    .program se0_skew_rx
+    .sideset 0
+        WAIT 1 FE RX_BYTE
+        IN FE_RX, 8
+        PUSH BLOCK
+    done:
+        JMP done
+    """
+    prx = assemble(rx_asm)
+    await host.write_imem(0, prx.words)
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "in_right": 0,
+        "wrap_bot": prx.wrap_bot, "wrap_top": prx.wrap_top, "jmp_base": 0,
+        "codec_mode": 0, "diff_en": 1, "fe_tx_en": 0, "fe_rx_en": 1,
+        "dpll_en": 0, "stuff_n": 0,
+        "fe_period_q8_4": 0x00A0,  # 10 cyc/bit
+        "fe_in_pin": 2,            # D+=uio[2], D-=uio[3]
+    })
+
+    # Idle J: D+=1, D-=0
+    dut.uio_in.value = 0x04
+    await ClockCycles(dut.clk, 4)
+    await host.ctrl(0x08)
+    await host.ctrl(0x01)
+
+    target = 0xA4  # LSB-first: 0,0,1,0,0,1,0,1
+    for i in range(8):
+        b = (target >> i) & 1
+        if i == 3:
+            # Inject 1-cycle {D+, D-} = {0, 0} skew glitch at transition edge!
+            dut.uio_in.value = 0x00
+            await ClockCycles(dut.clk, 1)
+            dut.uio_in.value = 0x04 if b else 0x08
+            await ClockCycles(dut.clk, 9)
+        else:
+            dut.uio_in.value = 0x04 if b else 0x08
+            await ClockCycles(dut.clk, 10)
+
+    got = await wait_rx_bytes(host, 0, 1, timeout_cycles=400)
+    assert got == [target], f"C3 FAIL: 1-cycle SE0 skew aborted packet, got {[hex(x) for x in got]}"
+    dut._log.info(f"PASS: C3 1-cycle D+/D- skew glitch rejected, rx={[hex(x) for x in got]}!")
+
+
+@cocotb.test()
+async def test_audit_manch_false_start_and_stuff(dut):
+    """Regression (C4): Manchester '1' start emits zero phantom '0' (no stuffer corruption)."""
+    host = await reset_and_init(dut)
+
+    rx_asm = """
+    .program manch_fs_rx
+    .sideset 0
+        WAIT 1 FE RX_BYTE
+        IN FE_RX, 8
+        PUSH BLOCK
+    done:
+        JMP done
+    """
+    prx = assemble(rx_asm)
+    await host.write_imem(0, prx.words)
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "in_right": 0,
+        "wrap_bot": prx.wrap_bot, "wrap_top": prx.wrap_top, "jmp_base": 0,
+        "codec_mode": 2, "diff_en": 1, "fe_tx_en": 0, "fe_rx_en": 1,
+        "dpll_en": 1, "dpll_gain": 2,
+        "stuff_n": 2, "stuff_pol": 0,   # would trigger stuff_err if phantom '0' emitted!
+        "fe_period_q8_4": 0x0080,      # 8 cyc/bit = 4 cyc/half-bit
+        "fe_in_pin": 2,
+    })
+
+    # Idle J: D+=1, D-=0
+    dut.uio_in.value = 0x04
+    await ClockCycles(dut.clk, 4)
+    await host.ctrl(0x08)
+    await host.ctrl(0x01)
+
+    # LSB-first data = [1, 0, 0, 1, 0, 1, 0, 1] -> 0xA9
+    # With stuff_n=2, stuff_pol=0, a stuffed '1' follows the two '0's.
+    wire_bits = [1, 0, 0, 1, 1, 0, 1, 0, 1]
+    for b in wire_bits:
+        # IEEE 802.3 Manchester: 0 = H->L, 1 = L->H
+        h0, h1 = (0, 1) if b else (1, 0)
+        dut.uio_in.value = 0x04 if h0 else 0x08
+        await ClockCycles(dut.clk, 4)
+        dut.uio_in.value = 0x04 if h1 else 0x08
+        await ClockCycles(dut.clk, 4)
+    # Hold idle
+    dut.uio_in.value = 0x04
+    got = await wait_rx_bytes(host, 0, 1, timeout_cycles=400)
+    csr02 = await host.read_csr(0x02)
+    stuff_err0 = (csr02 >> 2) & 1
+    assert got == [0xA9], f"C4 FAIL: got {[hex(x) for x in got]}, expected [0xa9]"
+    assert stuff_err0 == 0, f"C4 FAIL: spurious stuff_err (CSR 0x02={hex(csr02)})"
+    dut._log.info("PASS: C4 Manchester '1' false-start emitted zero phantom bits (rx=0xa9, stuff_err=0)!")
+
+
+@cocotb.test()
+async def test_audit_pull_rx_empty_race_and_irq_rw1c(dut):
+    """Regression (H6, M1): empty PULL_RX never discards concurrent push; IRQ RW1C preserves SM clr."""
+    host = await reset_and_init(dut)
+
+    # M1: SM0 sets IRQ 0 & 1, waits a moment, then clears IRQ 1 while host RW1Cs IRQ 0
+    m1_asm = """
+    .program irq_race
+    .sideset 0
+        IRQ SET 0
+        IRQ SET 1
+        IRQ CLR 1
+    done:
+        JMP done
+    """
+    pm1 = assemble(m1_asm)
+    await host.write_imem(0, pm1.words)
+    await host.load_sm_config(0, {
+        "clkdiv": 2, "wrap_bot": pm1.wrap_bot, "wrap_top": pm1.wrap_top, "jmp_base": 0,
+    })
+    await host.ctrl(0x08)
+    await host.ctrl(0x01)
+    await ClockCycles(dut.clk, 8)
+    # Even across repeated RW1C writes while SM0 runs, verify IRQ bits never stay stuck
+    await host.write_csr(0x03, 0x01)
+    await ClockCycles(dut.clk, 12)
+    irq_after = await host.read_csr(0x03)
+    assert irq_after == 0x00, f"M1 FAIL: glb_irq_q={hex(irq_after)}, expected 0x00"
+
+    # H6: Pre-started SM0 with delay so push fires mid-PULL_RX frame while FIFO was empty at arg end
+    h6_delay_asm = """
+    .program h6_delay
+    .sideset 0
+        PULL BLOCK
+        MOV ISR, OSR
+        SET X, 15
+    dly:
+        JMP X-- dly [15]
+        PUSH BLOCK
+    done:
+        JMP done
+    """
+    pd = assemble(h6_delay_asm)
+    await host.write_imem(0, pd.words)
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "out_right": 1, "in_right": 0,
+        "wrap_bot": pd.wrap_bot, "wrap_top": pd.wrap_top, "jmp_base": 0,
+    })
+    await host.ctrl(0x08)
+    await host.push_tx(0, [0x7E])
+    await host.ctrl(0x01)
+    # Immediately issue PULL_RX while SM0 is counting down its delay (FIFO empty at arg end,
+    # then 0x7E arrives during the dummy byte window).
+    rx_first = await host.pull_rx(0, 1)
+    await ClockCycles(dut.clk, 400)
+    rx_second = await host.pull_rx(0, 1)
+    got_all = [x for x in (rx_first + rx_second) if x != 0]
+    assert got_all == [0x7E], f"H6 FAIL: pushed byte lost or duplicated! first={rx_first}, second={rx_second}"
+    dut._log.info(f"PASS: H6/M1 (PULL_RX empty race safe={got_all}, irq_rw1c={hex(irq_after)})!")
+
+
+@cocotb.test()
+async def test_audit_ts_cnt_tdm_wait(dut):
+    """Regression (M3): ts_cnt increments during TDM arbitration wait cycles."""
+    host = await reset_and_init(dut)
+
+    # SM0: reset ts, snap t0, execute 8 NOP-like loop iters, snap t1, push (t1)
+    # Push low byte of t1 after running with SM1 busy in parallel (2:1 TDM wheel).
+    sm0_asm = """
+    .program ts_tdm
+    .sideset 0
+        CTRL TS_RST
+        SET X, 15
+    lp:
+        JMP X-- lp
+        CTRL TS_SNAP
+        IN TS, 8
+        PUSH BLOCK
+    done:
+        JMP done
+    """
+    sm1_asm = """
+    .program busy_peer
+    .sideset 0
+    .org 32
+    .jmp_base 32
+    spin:
+        JMP spin
+    """
+    p0 = assemble(sm0_asm)
+    p1 = assemble(sm1_asm)
+    await host.write_imem(0, p0.words)
+    await host.write_imem(32, p1.words)
+
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "in_right": 0,
+        "wrap_bot": p0.wrap_bot, "wrap_top": p0.wrap_top, "jmp_base": 0,
+    })
+    await host.load_sm_config(1, {
+        "clkdiv": 0,
+        "wrap_bot": p1.wrap_bot, "wrap_top": p1.wrap_top, "jmp_base": 32,
+    })
+    await host.write_csr(0x09, 0x8A)  # alternating SM0/SM1
+    await host.ctrl(0x08)
+    await host.ctrl(0x03)
+
+    # Instructions from CTRL TS_RST (pc=0) to CTRL TS_SNAP (pc=3):
+    #   pc=0: CTRL TS_RST (clears ts_cnt=0)
+    #   pc=1: SET X, 15 (1 instr)
+    #   pc=2: JMP X-- lp (16 instrs: X=15..0)
+    #   pc=3: CTRL TS_SNAP (reads ts_cnt before increment!)
+    # Total SM0 instructions = 17; with 50/50 TDM share -> ~34 real clk cycles (old bug: ~17!).
+    got = await wait_rx_bytes(host, 0, 1, timeout_cycles=400)
+    assert got[0] >= 30, f"M3 FAIL: ts_cnt stalled during TDM wait! got={got[0]} (expected ~34)"
+    dut._log.info(f"PASS: M3 ts_cnt ticked during TDM wait (delta={got[0]} real cycles for 17 SM0 instrs)!")

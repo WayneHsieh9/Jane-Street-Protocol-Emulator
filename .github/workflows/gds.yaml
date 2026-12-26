@@ -2,6 +2,17 @@ name: gds
 
 on:
   push:
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'tests_py/**'
+      - 'test/flex/**'
+      - 'test/fuzz/**'
+      - 'formal/**'
+      - 'tools/**'
+      - 'sim/**'
+      - 'firmware/**'
+      - 'sram/**'
   workflow_dispatch:
 
 jobs:

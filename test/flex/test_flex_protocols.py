@@ -492,8 +492,11 @@ async def test_nec_ir_tx(dut):
     await host.push_tx(0, nec_frame)
     runs = await cap_task
 
-    assert runs[0] == (1, 64), f"NEC leader mark mismatch: {runs[0]} != (1, 64)"
-    assert runs[1] == (0, 32), f"NEC leader space mismatch: {runs[1]} != (0, 32)"
+    # On the 2-stage Fetch/Execute pipeline, single-SM clkdiv=0 executes at 2 clk/tick
+    # (1 hazard bubble per back-to-back same-SM tick -> exact 2x widths, 0% jitter).
+    scale = 2
+    assert runs[0] == (1, 64 * scale), f"NEC leader mark mismatch: {runs[0]} != (1, {64 * scale})"
+    assert runs[1] == (0, 32 * scale), f"NEC leader space mismatch: {runs[1]} != (0, {32 * scale})"
 
     exp_bits = []
     for b in nec_frame:
@@ -503,17 +506,17 @@ async def test_nec_ir_tx(dut):
     for i in range(32):
         mark = runs[2 + 2 * i]
         space = runs[3 + 2 * i]
-        assert mark == (1, 4), f"NEC bit {i} mark mismatch: {mark} != (1, 4)"
-        if space == (0, 4):
+        assert mark == (1, 4 * scale), f"NEC bit {i} mark mismatch: {mark} != (1, {4 * scale})"
+        if space == (0, 4 * scale):
             got_bits.append(0)
-        elif space == (0, 12):
+        elif space == (0, 12 * scale):
             got_bits.append(1)
         else:
             raise AssertionError(f"NEC bit {i} space mismatch: {space}")
 
     assert got_bits == exp_bits, f"NEC decoded bits mismatch: {got_bits} != {exp_bits}"
-    assert runs[66] == (1, 4), f"NEC stop burst mismatch: {runs[66]} != (1, 4)"
-    dut._log.info("PASS: NEC IR exact 64H/32L leader, all 32 bits (4H+4L / 4H+12L), 4H stop burst!")
+    assert runs[66] == (1, 4 * scale), f"NEC stop burst mismatch: {runs[66]} != (1, {4 * scale})"
+    dut._log.info("PASS: NEC IR exact 128H/64L leader, all 32 bits (8H+8L / 8H+24L), 8H stop burst!")
 
 
 # ---------------------------------------------------------------------------
@@ -733,17 +736,20 @@ async def test_dshot_tx(dut):
     await host.push_tx(0, frame_bytes)
     runs = await cap_task
 
+    # On the 2-stage Fetch/Execute pipeline, single-SM clkdiv=0 executes at 2 clk/tick
+    # (exact 6H/10L & 12H/4L = exact 37.5% / 75.0% duty cycle, 0% jitter).
+    scale = 2
     exp_bits = [(frame16 >> (15 - i)) & 1 for i in range(16)]
     got_h = [runs[2 * i][1] for i in range(16)]
-    exp_h = [6 if b else 3 for b in exp_bits]
+    exp_h = [(6 if b else 3) * scale for b in exp_bits]
     assert got_h == exp_h, f"DShot HIGH widths mismatch: {got_h} != {exp_h}"
     # Check inter-bit LOW widths within each byte (skip pull boundary at bit 7->8)
     for i in range(15):
         if i == 7:
             continue
-        exp_l = 2 if exp_bits[i] else 5
+        exp_l = (2 if exp_bits[i] else 5) * scale
         assert runs[2 * i + 1] == (0, exp_l), f"DShot bit {i} LOW mismatch: {runs[2 * i + 1]} != (0, {exp_l})"
-    dut._log.info(f"PASS: DShot frame 0x{frame16:04X} (exact 3H/5L & 6H/2L = 37.5%/75.0% duty)!")
+    dut._log.info(f"PASS: DShot frame 0x{frame16:04X} (exact 6H/10L & 12H/4L = 37.5%/75.0% duty)!")
 
 
 # ---------------------------------------------------------------------------

@@ -363,10 +363,13 @@ module cw_front_end (
   logic rx_dp_prev, rx_dm_prev;
   logic rx_primed;
   logic rx_bit_raw;
+  logic se0_raw, se0_prev_q;
   logic se0_seen;
 
   assign rx_bit_raw = rx_dp_q ^ inv_rx;
-  assign se0_det    = diff_en & (~rx_dp_q) & (~rx_dm_q);
+  assign se0_raw    = diff_en & (~rx_dp_q) & (~rx_dm_q);
+  // Require 2 consecutive cycles of SE0 to reject 1-cycle D+/D- transition skew
+  assign se0_det    = se0_raw & se0_prev_q;
   assign edge_det   = fe_rx_en & rx_primed &
                       ((rx_dp_q != rx_dp_prev) || (diff_en && (rx_dm_q != rx_dm_prev)));
 
@@ -420,9 +423,12 @@ module cw_front_end (
   logic        rx_active;
   logic        rx_sampled;
   logic        rx_manch_first;
+  logic        rx_manch_pend_q;
+  logic        rx_manch_bit0_q;
   logic        rx_nrzi_prev;
   logic [2:0]  rx_stuff_cnt;
   logic [2:0]  rx_bit_cnt;
+  logic [6:0]  rx_byte_shift_q;
   logic [1:0]  rx_good_cnt;
 
   // Combinational DPLL phase-error calculation for RAW/NRZI and Manchester
@@ -460,16 +466,19 @@ module cw_front_end (
 
     if (fe_rx_en && rx_primed && !se0_det) begin
       if (codec_mode == cw_pkg::CODEC_MANCH) begin
-        if (edge_det) begin
-          if (!rx_active) begin
-            // Tentative start on first edge (matches idle=1 -> bit 0 directly)
-            rx_raw_bit_ev  = 1'b1;
-            rx_raw_bit_val = rx_bit_raw;
-          end else if ((rx_phase >= manch_win_min) && (rx_phase <= manch_win_max)) begin
-            // Mid-bit edge: IEEE 802.3 rising=1, falling=0
-            rx_raw_bit_ev  = 1'b1;
-            rx_raw_bit_val = rx_bit_raw;
-          end
+        if (edge_det && rx_active && rx_manch_first && (rx_phase < manch_win_min)) begin
+          // False-start recovery: commit the true mid-bit value once (no phantom 0)
+          rx_raw_bit_ev  = 1'b1;
+          rx_raw_bit_val = rx_bit_raw;
+        end else if (rx_manch_pend_q && !edge_det && (rx_phase_inc >= manch_win_min)) begin
+          // No early edge arrived before 0.75T -> first edge was a true mid-bit
+          rx_raw_bit_ev  = 1'b1;
+          rx_raw_bit_val = rx_manch_bit0_q;
+        end else if (edge_det && rx_active &&
+                     (rx_phase >= manch_win_min) && (rx_phase <= manch_win_max)) begin
+          // Mid-bit edge: IEEE 802.3 rising=1, falling=0
+          rx_raw_bit_ev  = 1'b1;
+          rx_raw_bit_val = rx_bit_raw;
         end
       end else begin
         // CODEC_RAW / CODEC_NRZI: sample at mid-bit center
@@ -492,17 +501,21 @@ module cw_front_end (
       rx_dm_q       <= 1'b0;
       rx_dp_prev    <= 1'b1;
       rx_dm_prev    <= 1'b0;
-      rx_primed     <= 1'b0;
-      se0_seen      <= 1'b0;
-      rx_eop        <= 1'b0;
-      rx_phase      <= 17'd0;
-      rx_active     <= 1'b0;
-      rx_sampled    <= 1'b0;
-      rx_manch_first<= 1'b0;
-      rx_nrzi_prev  <= 1'b1;
-      rx_stuff_cnt  <= 3'd0;
-      rx_bit_cnt    <= 3'd0;
-      rx_good_cnt   <= 2'd0;
+      rx_primed       <= 1'b0;
+      se0_prev_q      <= 1'b0;
+      se0_seen        <= 1'b0;
+      rx_eop          <= 1'b0;
+      rx_phase        <= 17'd0;
+      rx_active       <= 1'b0;
+      rx_sampled      <= 1'b0;
+      rx_manch_first  <= 1'b0;
+      rx_manch_pend_q <= 1'b0;
+      rx_manch_bit0_q <= 1'b0;
+      rx_nrzi_prev    <= 1'b1;
+      rx_stuff_cnt    <= 3'd0;
+      rx_bit_cnt      <= 3'd0;
+      rx_byte_shift_q <= 7'd0;
+      rx_good_cnt     <= 2'd0;
       rx_bit_valid  <= 1'b0;
       rx_bit        <= 1'b0;
       rx_byte_valid <= 1'b0;
@@ -529,34 +542,44 @@ module cw_front_end (
       end
 
       if (!fe_rx_en || clr_err) begin
-        rx_primed    <= 1'b0;
-        se0_seen     <= 1'b0;
-        rx_phase     <= 17'd0;
-        rx_active    <= 1'b0;
-        rx_sampled   <= 1'b0;
-        rx_manch_first <= 1'b0;
-        rx_nrzi_prev <= rx_bit_raw;
-        rx_stuff_cnt <= 3'd0;
-        rx_bit_cnt   <= 3'd0;
-        rx_good_cnt  <= 2'd0;
-        dpll_lock    <= 1'b0;
+        rx_primed       <= 1'b0;
+        se0_prev_q      <= 1'b0;
+        se0_seen        <= 1'b0;
+        rx_phase        <= 17'd0;
+        rx_active       <= 1'b0;
+        rx_sampled      <= 1'b0;
+        rx_manch_first  <= 1'b0;
+        rx_manch_pend_q <= 1'b0;
+        rx_manch_bit0_q <= 1'b0;
+        rx_nrzi_prev    <= rx_bit_raw;
+        rx_stuff_cnt    <= 3'd0;
+        rx_bit_cnt      <= 3'd0;
+        rx_byte_shift_q <= 7'd0;
+        rx_good_cnt     <= 2'd0;
+        dpll_lock       <= 1'b0;
       end else if (!rx_primed) begin
         // Capture idle line level on first enabled cycle to avoid false start edge
-        rx_primed    <= 1'b1;
-        rx_dp_prev   <= rx_dp_q;
-        rx_dm_prev   <= rx_dm_q;
-        rx_nrzi_prev <= rx_bit_raw;
+        rx_primed       <= 1'b1;
+        se0_prev_q      <= 1'b0;
+        rx_dp_prev      <= rx_dp_q;
+        rx_dm_prev      <= rx_dm_q;
+        rx_nrzi_prev    <= rx_bit_raw;
       end else begin
+        // Debounce SE0 across 2 consecutive cycles to ignore 1-cycle D+/D- skew
+        se0_prev_q <= se0_raw;
         // SE0 / EOP tracking
         if (se0_det) begin
-          se0_seen     <= 1'b1;
-          rx_active    <= 1'b0;
-          rx_sampled   <= 1'b0;
-          rx_phase     <= 17'd0;
-          rx_stuff_cnt <= 3'd0;
-          rx_bit_cnt   <= 3'd0;
-          rx_good_cnt  <= 2'd0;
-          dpll_lock    <= 1'b0;
+          se0_seen        <= 1'b1;
+          rx_active       <= 1'b0;
+          rx_sampled      <= 1'b0;
+          rx_manch_first  <= 1'b0;
+          rx_manch_pend_q <= 1'b0;
+          rx_phase        <= 17'd0;
+          rx_stuff_cnt    <= 3'd0;
+          rx_bit_cnt      <= 3'd0;
+          rx_byte_shift_q <= 7'd0;
+          rx_good_cnt     <= 2'd0;
+          dpll_lock       <= 1'b0;
         end else if (se0_seen) begin
           // SE0 ended and returned to idle -> pulse rx_eop and re-sync NRZI ref
           se0_seen     <= 1'b0;
@@ -568,22 +591,31 @@ module cw_front_end (
           // ---------------------------------------------------------------
           if (!rx_active) begin
             if (edge_det) begin
-              rx_active      <= 1'b1;
-              rx_manch_first <= 1'b1;
-              rx_phase       <= 17'h00010;
-              rx_good_cnt    <= 2'd0;
+              // Defer committing bit 0 until 0.75T (or false-start recovery)
+              // so a leading edge of a '1' bit never emits a phantom '0' pulse.
+              rx_active       <= 1'b1;
+              rx_manch_first  <= 1'b1;
+              rx_manch_pend_q <= 1'b1;
+              rx_manch_bit0_q <= rx_bit_raw;
+              rx_phase        <= 17'h00010;
+              rx_good_cnt     <= 2'd0;
             end
           end else if (edge_det && rx_manch_first && (rx_phase < manch_win_min)) begin
             // IEEE 802.3 false-start recovery: previous edge was a 0.5T leading
             // boundary of a '1' bit (idle H -> L -> H). Re-lock on this true
-            // mid-bit edge and overwrite the tentative first bit in rx_byte[7].
-            rx_manch_first <= 1'b0;
-            rx_phase       <= 17'h00010;
-            rx_byte[7]     <= rx_bit_raw;
-            rx_bit         <= rx_bit_raw;
+            // mid-bit edge; rx_raw_bit_ev commits rx_bit_raw cleanly once.
+            rx_manch_first  <= 1'b0;
+            rx_manch_pend_q <= 1'b0;
+            rx_phase        <= 17'h00010;
+          end else if (rx_manch_pend_q && !edge_det && (rx_phase_inc >= manch_win_min)) begin
+            // First edge confirmed as true mid-bit; rx_raw_bit_ev commits bit 0.
+            rx_manch_first  <= 1'b0;
+            rx_manch_pend_q <= 1'b0;
+            rx_phase        <= rx_phase_inc;
           end else if (edge_det && (rx_phase >= manch_win_min) && (rx_phase <= manch_win_max)) begin
             // Valid mid-bit edge: apply DPLL phase correction and track lock
-            rx_manch_first <= 1'b0;
+            rx_manch_first  <= 1'b0;
+            rx_manch_pend_q <= 1'b0;
             if (rx_phase_nudged_manch < 18'sd0) begin
               rx_phase <= 17'd0;
             end else if (rx_phase_nudged_manch > $signed({1'b0, bit_period_17})) begin
@@ -604,10 +636,11 @@ module cw_front_end (
             end
           end else if (rx_phase_inc > manch_win_max) begin
             // Missed mid-bit edge -> drop active/lock so next edge re-locks cleanly
-            rx_active      <= 1'b0;
-            rx_manch_first <= 1'b0;
-            rx_phase       <= 17'd0;
-            rx_good_cnt <= 2'd0;
+            rx_active       <= 1'b0;
+            rx_manch_first  <= 1'b0;
+            rx_manch_pend_q <= 1'b0;
+            rx_phase        <= 17'd0;
+            rx_good_cnt     <= 2'd0;
             if (dpll_lock) begin
               dpll_lock   <= 1'b0;
               dpll_unlock <= 1'b1;
@@ -703,13 +736,15 @@ module cw_front_end (
             rx_bit_valid <= 1'b1;
             rx_bit       <= rx_raw_bit_val;
 
-            // Assemble byte LSB-first
-            rx_byte <= {rx_raw_bit_val, rx_byte[7:1]};
+            // Assemble byte LSB-first in 7-bit shift register; latch complete
+            // byte into rx_byte holding register so next bit never overwrites it.
             if (rx_bit_cnt == 3'd7) begin
+              rx_byte       <= {rx_raw_bit_val, rx_byte_shift_q};
               rx_byte_valid <= 1'b1;
               rx_bit_cnt    <= 3'd0;
             end else begin
-              rx_bit_cnt <= rx_bit_cnt + 3'd1;
+              rx_byte_shift_q <= {rx_raw_bit_val, rx_byte_shift_q[6:1]};
+              rx_bit_cnt      <= rx_bit_cnt + 3'd1;
             end
           end
         end

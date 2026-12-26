@@ -106,24 +106,34 @@ module cw_sm_barrel #(
   cw_pkg::sm_ctx_t ctx0_q, ctx1_q;
   logic [1:0]      slot_q;
   logic [1:0]      pend_step_q;
-  // Hold 1-cycle front-end RX valid pulses until the owning SM executes a slot
-  logic [1:0]      fe_rx_byte_pend_q;
+  // Hold 1-cycle front-end event pulses {rx_eop[7], edge_det[3], rx_byte_v[1], rx_bit_v[0]}
+  // until the owning SM explicitly consumes them via WAIT 1 FE or IN FE_RX
   logic [1:0]      fe_rx_bit_pend_q;
+  logic [1:0]      fe_rx_byte_pend_q;
+  logic [1:0]      fe_edge_pend_q;
+  logic [1:0]      fe_eop_pend_q;
   // Pre-decoded (ctx*_q.clkdiv_cnt == 0) flags to keep 16-bit compare off critical path
   logic [1:0]      clkdiv_zero_q;
 
   // Stage 1 -> Stage 2 Fetch/Execute pipeline registers
   logic            exec_valid_q;
+  logic            exec_is_step_q;
   logic            act_sm_q;
   logic [INSTR_W-1:0] ir_q;
 
   wire [7:0] fe_events0_eff = {
-    fe_events0[7:2],
+    fe_events0[7] | fe_eop_pend_q[0],
+    fe_events0[6:4],
+    fe_events0[3] | fe_edge_pend_q[0],
+    fe_events0[2],
     fe_events0[1] | fe_rx_byte_pend_q[0],
     fe_events0[0] | fe_rx_bit_pend_q[0]
   };
   wire [7:0] fe_events1_eff = {
-    fe_events1[7:2],
+    fe_events1[7] | fe_eop_pend_q[1],
+    fe_events1[6:4],
+    fe_events1[3] | fe_edge_pend_q[1],
+    fe_events1[2],
     fe_events1[1] | fe_rx_byte_pend_q[1],
     fe_events1[0] | fe_rx_bit_pend_q[1]
   };
@@ -180,14 +190,17 @@ module cw_sm_barrel #(
     end
   end
 
-  wire fetch_sel0 = fetch_valid && !fetch_sm;
-  wire fetch_sel1 = fetch_valid &&  fetch_sm;
+  wire fetch_sel0    = fetch_valid && !fetch_sm;
+  wire fetch_sel1    = fetch_valid &&  fetch_sm;
+  wire fetch_is_step = fetch_sm ? (!en[1] && rdy1_step) : (!en[0] && rdy0_step);
 
   // Single shared IMEM fetch port (latched into ir_q at end of Stage 1)
   assign imem_addr = fetch_sm ? ctx1_q.pc : ctx0_q.pc;
 
-  // Stage 2 active signals driven purely from pipeline registers
-  wire exec_valid = exec_valid_q;
+  // Stage 2 active signals driven from pipeline registers; squash in-flight
+  // run instruction immediately if en[act_sm_q] drops (M4), while still
+  // allowing single-step instructions (exec_is_step_q=1) to execute while halted.
+  wire exec_valid = exec_valid_q && (exec_is_step_q || en[act_sm_q]);
   wire act_sm     = act_sm_q;
   assign active_sm_out = act_sm_q;
 
@@ -200,6 +213,8 @@ module cw_sm_barrel #(
   wire [15:0] ex_pin_out_val, ex_pin_out_we, ex_pin_dir_val, ex_pin_dir_we;
   wire        ex_tx_pop, ex_rx_push;
   wire [7:0]  ex_rx_wdata, ex_irq_set, ex_irq_clr;
+  wire [7:0]  ex_fe_ev_consume;
+  wire        _unused_fe_ev_consume = &{ex_fe_ev_consume[6:4], ex_fe_ev_consume[2], 1'b0};
   wire        ex_fe_tx_valid, ex_fe_tx_bit_we, ex_fe_tx_bit_val;
   wire [7:0]  ex_fe_tx_data;
   wire        ex_fe_flush, ex_fe_eop, ex_fe_clr_err;
@@ -251,6 +266,7 @@ module cw_sm_barrel #(
     .irq_clr          (ex_irq_clr),
     .fe_events        (act_sm ? fe_events1_eff    : fe_events0_eff),
     .fe_rx_data       (act_sm ? fe_rx_data1       : fe_rx_data0),
+    .fe_ev_consume    (ex_fe_ev_consume),
     .fe_tx_valid      (ex_fe_tx_valid),
     .fe_tx_data       (ex_fe_tx_data),
     .fe_tx_bit_we     (ex_fe_tx_bit_we),
@@ -336,10 +352,13 @@ module cw_sm_barrel #(
       ctx1_q            <= '0;
       slot_q            <= 2'd0;
       pend_step_q       <= 2'b00;
-      fe_rx_byte_pend_q <= 2'b00;
       fe_rx_bit_pend_q  <= 2'b00;
+      fe_rx_byte_pend_q <= 2'b00;
+      fe_edge_pend_q    <= 2'b00;
+      fe_eop_pend_q     <= 2'b00;
       clkdiv_zero_q     <= 2'b11;
       exec_valid_q      <= 1'b0;
+      exec_is_step_q    <= 1'b0;
       act_sm_q          <= 1'b0;
       ir_q              <= '0;
     end else if (soft_rst) begin
@@ -349,39 +368,65 @@ module cw_sm_barrel #(
       ctx1_q.pc         <= cfg1_jmp_base;
       slot_q            <= 2'd0;
       pend_step_q       <= 2'b00;
-      fe_rx_byte_pend_q <= 2'b00;
       fe_rx_bit_pend_q  <= 2'b00;
+      fe_rx_byte_pend_q <= 2'b00;
+      fe_edge_pend_q    <= 2'b00;
+      fe_eop_pend_q     <= 2'b00;
       clkdiv_zero_q     <= 2'b11;
       exec_valid_q      <= 1'b0;
+      exec_is_step_q    <= 1'b0;
       act_sm_q          <= 1'b0;
       ir_q              <= '0;
     end else begin
       // Stage 1 -> Stage 2 pipeline register update
       exec_valid_q <= fetch_valid;
       if (fetch_valid) begin
-        act_sm_q <= fetch_sm;
-        ir_q     <= imem_rdata;
+        exec_is_step_q <= fetch_is_step;
+        act_sm_q       <= fetch_sm;
+        ir_q           <= imem_rdata;
       end
 
       // Park 4-slot wheel at slot 0 while both SMs are idle for deterministic start
       slot_q <= (en == 2'b00) ? 2'd0 : (slot_q + 2'd1);
 
-      // Latch 1-cycle FE RX pulses until the owning SM executes a cycle
-      // (clear takes priority on same-cycle observation to prevent double-read)
-      fe_rx_byte_pend_q[0] <= sel0 ? 1'b0 : (fe_events0[1] ? 1'b1 : fe_rx_byte_pend_q[0]);
-      fe_rx_byte_pend_q[1] <= sel1 ? 1'b0 : (fe_events1[1] ? 1'b1 : fe_rx_byte_pend_q[1]);
-      fe_rx_bit_pend_q[0]  <= sel0 ? 1'b0 : (fe_events0[0] ? 1'b1 : fe_rx_bit_pend_q[0]);
-      fe_rx_bit_pend_q[1]  <= sel1 ? 1'b0 : (fe_events1[0] ? 1'b1 : fe_rx_bit_pend_q[1]);
+      // Latch 1-cycle FE event pulses per owning SM until explicitly consumed
+      // by WAIT 1 FE or IN FE_RX; consuming a live pulse leaves pend=0, while
+      // consuming a pending pulse during a simultaneous new pulse preserves it.
+      fe_rx_bit_pend_q[0]  <= (sel0 && ex_fe_ev_consume[0])
+                              ? (fe_rx_bit_pend_q[0]  ? fe_events0[0] : 1'b0)
+                              : (fe_events0[0] | fe_rx_bit_pend_q[0]);
+      fe_rx_bit_pend_q[1]  <= (sel1 && ex_fe_ev_consume[0])
+                              ? (fe_rx_bit_pend_q[1]  ? fe_events1[0] : 1'b0)
+                              : (fe_events1[0] | fe_rx_bit_pend_q[1]);
+      fe_rx_byte_pend_q[0] <= (sel0 && ex_fe_ev_consume[1])
+                              ? (fe_rx_byte_pend_q[0] ? fe_events0[1] : 1'b0)
+                              : (fe_events0[1] | fe_rx_byte_pend_q[0]);
+      fe_rx_byte_pend_q[1] <= (sel1 && ex_fe_ev_consume[1])
+                              ? (fe_rx_byte_pend_q[1] ? fe_events1[1] : 1'b0)
+                              : (fe_events1[1] | fe_rx_byte_pend_q[1]);
+      fe_edge_pend_q[0]    <= (sel0 && ex_fe_ev_consume[3])
+                              ? (fe_edge_pend_q[0]    ? fe_events0[3] : 1'b0)
+                              : (fe_events0[3] | fe_edge_pend_q[0]);
+      fe_edge_pend_q[1]    <= (sel1 && ex_fe_ev_consume[3])
+                              ? (fe_edge_pend_q[1]    ? fe_events1[3] : 1'b0)
+                              : (fe_events1[3] | fe_edge_pend_q[1]);
+      fe_eop_pend_q[0]     <= (sel0 && ex_fe_ev_consume[7])
+                              ? (fe_eop_pend_q[0]     ? fe_events0[7] : 1'b0)
+                              : (fe_events0[7] | fe_eop_pend_q[0]);
+      fe_eop_pend_q[1]     <= (sel1 && ex_fe_ev_consume[7])
+                              ? (fe_eop_pend_q[1]     ? fe_events1[7] : 1'b0)
+                              : (fe_events1[7] | fe_eop_pend_q[1]);
 
       // Track pending single-step pulses for halted SMs (consumed at Fetch)
       pend_step_q[0] <= (step_pulse && !en[0]) ? !fetch_sel0 : (fetch_sel0 ? 1'b0 : pend_step_q[0]);
       pend_step_q[1] <= (step_pulse && !en[1]) ? !fetch_sel1 : (fetch_sel1 ? 1'b0 : pend_step_q[1]);
 
-      // Context 0 update (clkdiv owned by Fetch/countdown; datapath by Execute)
+      // Context 0 update (clkdiv owned by Fetch/countdown; datapath by Execute).
+      // ts_cnt ticks every cycle en[0] is high, including Fetch and TDM waits (H1/M3).
       if (sel0) begin
         ctx0_q            <= ex_ctx_out_s;
         ctx0_q.clkdiv_cnt <= ctx0_q.clkdiv_cnt;
-      end else if (en[0] && !clkdiv_zero_q[0]) begin
+      end else if (en[0]) begin
         ctx0_q.ts_cnt <= ctx0_q.ts_cnt + 16'd1;
       end
 
@@ -393,11 +438,12 @@ module cw_sm_barrel #(
         clkdiv_zero_q[0]  <= (ctx0_q.clkdiv_cnt == 16'd1);
       end
 
-      // Context 1 update (clkdiv owned by Fetch/countdown; datapath by Execute)
+      // Context 1 update (clkdiv owned by Fetch/countdown; datapath by Execute).
+      // ts_cnt ticks every cycle en[1] is high, including Fetch and TDM waits (H1/M3).
       if (sel1) begin
         ctx1_q            <= ex_ctx_out_s;
         ctx1_q.clkdiv_cnt <= ctx1_q.clkdiv_cnt;
-      end else if (en[1] && !clkdiv_zero_q[1]) begin
+      end else if (en[1]) begin
         ctx1_q.ts_cnt <= ctx1_q.ts_cnt + 16'd1;
       end
 

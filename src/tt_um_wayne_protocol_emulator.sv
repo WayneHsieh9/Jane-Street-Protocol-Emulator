@@ -35,6 +35,7 @@ module tt_um_wayne_protocol_emulator (
   logic [7:0]             host_tx_wdata;
   logic                   host_rx_pop, host_rx_sm;
   logic [7:0]             host_rx_rdata;
+  logic                   host_rx_empty;
 
   logic                   host_crc_wr;
   logic [2:0]             host_crc_addr;
@@ -69,6 +70,7 @@ module tt_um_wayne_protocol_emulator (
     .rx_pop     (host_rx_pop),
     .rx_sm      (host_rx_sm),
     .rx_rdata   (host_rx_rdata),
+    .rx_empty   (host_rx_empty),
     .crc_wr     (host_crc_wr),
     .crc_addr   (host_crc_addr),
     .crc_wdata  (host_crc_wdata),
@@ -242,6 +244,7 @@ module tt_um_wayne_protocol_emulator (
 
   // Shared RX read mux for host SPI
   assign host_rx_rdata = host_rx_sm ? rx_rdata[1] : rx_rdata[0];
+  assign host_rx_empty = host_rx_sm ? rx_empty[1] : rx_empty[0];
 
   // =========================================================================
   // CSR Write / IRQ Update
@@ -307,7 +310,8 @@ module tt_um_wayne_protocol_emulator (
       if (host_csr_wr) begin
         case (host_csr_addr)
           8'h00: glb_ctrl_q     <= host_csr_wdata & 8'h73; // mask self-clearing [3:2]
-          8'h03: glb_irq_q      <= (glb_irq_q & ~host_csr_wdata) | sm_irq_set[0] | sm_irq_set[1];
+          8'h03: glb_irq_q      <= (glb_irq_q & ~(host_csr_wdata | sm_irq_clr[0] | sm_irq_clr[1]))
+                                     | sm_irq_set[0] | sm_irq_set[1];
           8'h04: glb_loop_map_q   <= host_csr_wdata;
           8'h09: glb_slot_wheel_q <= host_csr_wdata;
           default: begin
@@ -455,26 +459,43 @@ module tt_um_wayne_protocol_emulator (
   logic [15:0] out_bus_q;
   logic [7:0]  uio_oe_q;
 
-  // Input buses per SM (with optional internal loopback)
+  // Input buses per SM (with optional internal loopback driven from post-FE/OD overlay)
+  logic [15:0] out_bus_drv;
+  logic [7:0]  uio_oe_drv;
   logic [15:0] in_bus_raw;
   logic [15:0] in_bus_sm [NUM_SM];
   logic        loop_bit_0, loop_bit_1;
 
   assign in_bus_raw = {4'b0000, 1'b0, ui_in[7:5], uio_in[7:0]};
-  assign loop_bit_0 = out_bus_q[glb_loop_map_q[3:0]];
-  assign loop_bit_1 = out_bus_q[glb_loop_map_q[7:4]];
+  assign loop_bit_0 = (cfg_od_en_q[0] && (glb_loop_map_q[3:0] < 4'd8) &&
+                       !uio_oe_drv[glb_loop_map_q[2:0]])
+                      ? 1'b1 : out_bus_drv[glb_loop_map_q[3:0]];
+  assign loop_bit_1 = (cfg_od_en_q[1] && (glb_loop_map_q[7:4] < 4'd8) &&
+                       !uio_oe_drv[glb_loop_map_q[6:4]])
+                      ? 1'b1 : out_bus_drv[glb_loop_map_q[7:4]];
 
   always_comb begin
+    logic [3:0] lp0, lp0_n, lp1, lp1_n;
+    lp0   = glb_loop_map_q[3:0];
+    lp0_n = lp0 + 4'd1;
+    lp1   = glb_loop_map_q[7:4];
+    lp1_n = lp1 + 4'd1;
     in_bus_sm[0] = in_bus_raw;
     in_bus_sm[1] = in_bus_raw;
     // GLB_CTRL[4] = loop SM0->SM1, GLB_CTRL[5] = loop SM1->SM0
     if (glb_ctrl_q[4]) begin
       in_bus_sm[1][11] = loop_bit_0;
-      if (glb_loop_map_q[3:0] < 4'd8) in_bus_sm[1][{1'b0, glb_loop_map_q[2:0]}] = loop_bit_0;
+      if (lp0 < 4'd8) in_bus_sm[1][{1'b0, lp0[2:0]}] = loop_bit_0;
+      if (cfg_diff_en_q[0] && (lp0 < 4'd7)) begin
+        in_bus_sm[1][{1'b0, lp0_n[2:0]}] = out_bus_drv[lp0_n];
+      end
     end
     if (glb_ctrl_q[5]) begin
       in_bus_sm[0][11] = loop_bit_1;
-      if (glb_loop_map_q[7:4] < 4'd8) in_bus_sm[0][{1'b0, glb_loop_map_q[6:4]}] = loop_bit_1;
+      if (lp1 < 4'd8) in_bus_sm[0][{1'b0, lp1[2:0]}] = loop_bit_1;
+      if (cfg_diff_en_q[1] && (lp1 < 4'd7)) begin
+        in_bus_sm[0][{1'b0, lp1_n[2:0]}] = out_bus_drv[lp1_n];
+      end
     end
   end
 
@@ -517,9 +538,6 @@ module tt_um_wayne_protocol_emulator (
   end
 
   // Combinational front-end output overlay when fe_tx_en=1 (for zero-jitter TX)
-  logic [15:0] out_bus_drv;
-  logic [7:0]  uio_oe_drv;
-
   always_comb begin
     logic [3:0] p0, p1;
     out_bus_drv = out_bus_q;
@@ -532,14 +550,16 @@ module tt_um_wayne_protocol_emulator (
         p1 = cfg_fe_out_pin_q[f] + 4'd1;
         if (cfg_diff_en_q[f]) begin
           out_bus_drv[p0] = fe_out_dp[f];
-          out_bus_drv[p1] = fe_out_dm[f];
           if (p0 < 4'd8) uio_oe_drv[p0[2:0]] = ~fe_out_oe_n[f];
-          if (p1 < 4'd8) uio_oe_drv[p1[2:0]] = ~fe_out_oe_n[f];
+          if (p0 < 4'd15) begin
+            out_bus_drv[p1] = fe_out_dm[f];
+            if (p1 < 4'd8) uio_oe_drv[p1[2:0]] = ~fe_out_oe_n[f];
+          end
         end else if (cfg_od_en_q[f] && (p0 < 4'd8)) begin
           out_bus_drv[p0]     = 1'b0;
-          uio_oe_drv[p0[2:0]] = fe_out_oe_n[f] ? 1'b0 : ~fe_out_val[f];
+          uio_oe_drv[p0[2:0]] = fe_out_oe_n[f] ? 1'b0 : ~fe_out_dp[f];
         end else begin
-          out_bus_drv[p0] = fe_out_val[f];
+          out_bus_drv[p0] = fe_out_dp[f];
           if (p0 < 4'd8) uio_oe_drv[p0[2:0]] = ~fe_out_oe_n[f];
         end
       end
@@ -734,6 +754,7 @@ module tt_um_wayne_protocol_emulator (
                    crc_result[31:16], crc_raw,
                    sm_stalled[0], sm_stalled[1],
                    fe_dpll_unlock[0], fe_dpll_unlock[1],
+                   fe_out_val[0], fe_out_val[1],
                    fe_rx_bit[0], fe_rx_bit[1],
                    1'b0};
 
