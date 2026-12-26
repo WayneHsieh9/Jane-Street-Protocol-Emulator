@@ -519,9 +519,9 @@ module tt_um_wayne_protocol_emulator (
           if (p1 < 4'd8) uio_oe_drv[p1[2:0]] = ~fe_out_oe_n[f];
         end else if (cfg_od_en_q[f] && (p0 < 4'd8)) begin
           out_bus_drv[p0]     = 1'b0;
-          uio_oe_drv[p0[2:0]] = fe_out_oe_n[f] ? 1'b0 : ~fe_out_val[f];
+          uio_oe_drv[p0[2:0]] = fe_out_oe_n[f] ? 1'b0 : ~fe_out_dp[f];
         end else begin
-          out_bus_drv[p0] = fe_out_val[f];
+          out_bus_drv[p0] = fe_out_dp[f];
           if (p0 < 4'd8) uio_oe_drv[p0[2:0]] = ~fe_out_oe_n[f];
         end
       end
@@ -716,6 +716,7 @@ module tt_um_wayne_protocol_emulator (
                    crc_result[31:16], crc_raw,
                    sm_stalled[0], sm_stalled[1],
                    fe_dpll_unlock[0], fe_dpll_unlock[1],
+                   fe_out_val[0], fe_out_val[1],
                    fe_rx_bit[0], fe_rx_bit[1],
                    1'b0};
 
