@@ -1,0 +1,30 @@
+# SymbiYosys spec: Verified USB 2.0 CRC-5 token vectors driven directly
+# through src/cw_crc_lfsr.sv (including mixed REG_DATA_IN byte + bit feed).
+# Run:
+#   sby -f formal/crc_usb5.sby
+#   sby -f formal/crc_usb5.sby bmc
+#   sby -f formal/crc_usb5.sby cover
+
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 20
+cover: mode cover
+cover: depth 20
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal -sv cw_pkg.sv
+read -formal -sv cw_crc_lfsr.sv
+read -formal -sv crc_usb5_props.sv
+prep -top cw_crc_usb5_formal
+
+[files]
+src/cw_pkg.sv
+src/cw_crc_lfsr.sv
+formal/crc_usb5_props.sv

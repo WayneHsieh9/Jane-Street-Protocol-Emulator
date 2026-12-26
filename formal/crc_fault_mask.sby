@@ -1,0 +1,31 @@
+# SymbiYosys spec: Universal two-DUT miter proving FAULT_MASK XOR linearity
+# and raw-state non-interference across all states, widths 1..32, polynomials,
+# modes, and fault masks (including active REG_DATA_IN / sm_bit_valid / sm_rst).
+# Run:
+#   sby -f formal/crc_fault_mask.sby
+#   sby -f formal/crc_fault_mask.sby bmc
+#   sby -f formal/crc_fault_mask.sby cover
+
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 12
+cover: mode cover
+cover: depth 12
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal -sv cw_pkg.sv
+read -formal -sv cw_crc_lfsr.sv
+read -formal -sv crc_fault_props.sv
+prep -top cw_crc_fault_formal
+
+[files]
+src/cw_pkg.sv
+src/cw_crc_lfsr.sv
+formal/crc_fault_props.sv

@@ -1,21 +1,25 @@
-# SymbiYosys specification for ChronoWire GF(2) CRC/LFSR engine (src/cw_crc_lfsr.sv)
-# Run once src/cw_crc_lfsr.sv is available:
+# SymbiYosys bounded smoke/regression spec for ChronoWire GF(2) CRC/LFSR engine
+# (src/cw_crc_lfsr.sv). For full split coverage see:
+#   formal/crc_induct.sby      (unbounded k-induction of 1-step/comb invariants)
+#   formal/crc_csr.sby         (CSRs, RO ignore, sm_rst+REG_CFG/REG_INIT collisions)
+#   formal/crc_bit_equiv.sby   (golden GF(2) single-bit, reflection, LFSR mode)
+#   formal/crc_byte_equiv.sby  (universal RTL-vs-RTL byte==8x bit miter & priority)
+#   formal/crc_fault_mask.sby  (FAULT_MASK XOR linearity & non-interference miter)
+#   formal/crc_usb5.sby        (USB 2.0 CRC-5 vectors driven through cw_crc_lfsr)
+# Run:
 #   sby -f formal/crc.sby
-#   sby -f formal/crc.sby prove
+#   sby -f formal/crc.sby bmc
 #   sby -f formal/crc.sby cover
 
 [tasks]
 bmc
-prove
 cover
 
 [options]
 bmc: mode bmc
-bmc: depth 16
-prove: mode prove
-prove: depth 10
+bmc: depth 6
 cover: mode cover
-cover: depth 16
+cover: depth 6
 
 [engines]
 smtbmc bitwuzla

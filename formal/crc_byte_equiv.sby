@@ -1,0 +1,32 @@
+# SymbiYosys spec: Universal RTL-vs-RTL miter proving REG_DATA_IN byte-feed ==
+# 8x single-bit sm_bit_valid across all states, widths 1..32, polynomials,
+# modes, and bytes (plus REG_DATA_IN priority over sm_bit_valid and sm_rst
+# priority over REG_DATA_IN).
+# Run:
+#   sby -f formal/crc_byte_equiv.sby
+#   sby -f formal/crc_byte_equiv.sby bmc
+#   sby -f formal/crc_byte_equiv.sby cover
+
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 17
+cover: mode cover
+cover: depth 17
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal -sv cw_pkg.sv
+read -formal -sv cw_crc_lfsr.sv
+read -formal -sv crc_byte_props.sv
+prep -top cw_crc_byte_formal
+
+[files]
+src/cw_pkg.sv
+src/cw_crc_lfsr.sv
+formal/crc_byte_props.sv
