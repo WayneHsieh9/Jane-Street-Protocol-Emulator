@@ -1,0 +1,97 @@
+{
+  "//": "DRAFT LibreLane 3.1.x SRAM configuration for IHP CMOS5L 8x4 (1724.16 x 710.64 um).",
+  "//": "DO NOT replace src/config.json with this file until cw_sm_barrel is pipelined,",
+  "//": "ExtendPowerStripes plugin files are vendored, and ALL keys/paths below are verified",
+  "//": "against the pinned ttihp27a LibreLane + ihp-sg13cmos5l PDK version.",
+
+  "DESIGN_NAME": "tt_um_wayne_protocol_emulator",
+  "CLOCK_PORT": "clk",
+  "CLOCK_PERIOD": 25.0,
+
+  "VERILOG_DEFINES": [
+    "USE_IHP_SRAM"
+  ],
+
+  "//": "Verify exact macro files under $PDK_ROOT/ihp-sg13cmos5l/libs.ref/sg13cmos5l_sram/.",
+  "//": "Also verify LibreLane 3.1.0 MACROS schema (instances/location/orientation/lef/gds/nl/lib).",
+  "//": "Macro size (verified via public docs): 236.8 x 118.78 um; orient N or FS.",
+  "MACROS": {
+    "RM_IHPSG13_1P_256x16_c2_bm_bist": {
+      "gds": [
+        "dir::../pdk_verify/RM_IHPSG13_1P_256x16_c2_bm_bist.gds"
+      ],
+      "lef": [
+        "dir::../pdk_verify/RM_IHPSG13_1P_256x16_c2_bm_bist.lef"
+      ],
+      "nl": [
+        "dir::../src/sram_bb.v"
+      ],
+      "lib": {
+        "nom_typ_1p20V_25C": [
+          "dir::../pdk_verify/RM_IHPSG13_1P_256x16_c2_bm_bist_typ_1p20V_25C.lib"
+        ],
+        "nom_slow_1p08V_125C": [
+          "dir::../pdk_verify/RM_IHPSG13_1P_256x16_c2_bm_bist_slow_1p08V_125C.lib"
+        ],
+        "nom_fast_1p32V_m40C": [
+          "dir::../pdk_verify/RM_IHPSG13_1P_256x16_c2_bm_bist_fast_1p32V_m40C.lib"
+        ]
+      },
+      "instances": {
+        "u_imem.u_sram": {
+          "location": [20.0, 20.0],
+          "orientation": "FS"
+        }
+      }
+    }
+  },
+
+  "//": "LibreLane 3.1.0 uses PDN_* (replacing legacy OpenLane1/OL2 FP_PDN_*).",
+  "//": "Values below are derived from TinyTapeout/ttihp-cmos5l-sram-example:",
+  "//": "  VPITCH   = 44.96 um (4 x 11.24 um macro Metal4 column pitch)",
+  "//": "  VWIDTH   =  2.10 um (fits inside 2.81 um macro power columns)",
+  "//": "  VSPACING =  3.52 um (matches VPWR/VGND spacing)",
+  "//": "  VOFFSET  =  6.15 um (MUST BE RECOMPUTED for 8x4 macro X coordinate!)",
+  "PDN_VPITCH": 44.96,
+  "PDN_VWIDTH": 2.1,
+  "PDN_VSPACING": 3.52,
+  "PDN_VOFFSET": 6.15,
+  "PDN_MULTILAYER": 0,
+
+  "//": "Verify whether pinned LibreLane uses PDN_CFG (vs legacy FP_PDN_CFG).",
+  "PDN_CFG": "dir::pdn_cfg.tcl",
+
+  "//_meta_note": "Custom PDN stripe extension hook (vendor librelane_plugin_sram_pdn.py + odb_stripes.py from TinyTapeout/ttihp-cmos5l-sram-example before enabling):",
+  "//_meta_example": "meta: { substituting_steps: { +OpenROAD.GeneratePDN: Project.ExtendPowerStripes } }",
+
+  "//": "Floorplan / placement starting point (matches current main src/config.json).",
+  "PL_TARGET_DENSITY_PCT": 50,
+  "SYNTH_SHARE_RESOURCES": 0,
+  "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
+  "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.05,
+  "GRT_ALLOW_CONGESTION": 1,
+  "TOP_MARGIN_MULT": 1,
+  "BOTTOM_MARGIN_MULT": 1,
+  "LEFT_MARGIN_MULT": 6,
+  "RIGHT_MARGIN_MULT": 6,
+  "FP_SIZING": "absolute",
+  "IO_PIN_H_LENGTH": 2,
+  "IO_PIN_V_LENGTH": 2,
+  "RUN_CTS": 1,
+  "DESIGN_REPAIR_BUFFER_OUTPUT_PORTS": 0,
+
+  "//": "Per Jane Street FAQ / ttihp-cmos5l-sram-example: Magic DRC flags expected",
+  "//": "internal macro overlaps; official shuttle sign-off uses KLayout DRC.",
+  "//": "Keep ERROR_ON_* = 0 ONLY after visually inspecting PDN & overlaps outside macro!",
+  "RUN_MAGIC_DRC": 0,
+  "ERROR_ON_PDN_VIOLATIONS": 0,
+  "ERROR_ON_ILLEGAL_OVERLAPS": 0,
+
+  "//": "Keep KLayout DRC enabled for final SRAM sign-off run (even if disabled in fast dev runs).",
+  "RUN_KLAYOUT_DRC": 1,
+  "RUN_KLAYOUT_XOR": 0,
+  "RUN_LINTER": 1,
+  "LINTER_INCLUDE_PDK_MODELS": 1,
+  "MAGIC_DEF_LABELS": 0,
+  "MAGIC_WRITE_LEF_PINONLY": 1
+}
