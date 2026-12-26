@@ -536,9 +536,9 @@ class TestRp2350LoaderVsBfm(unittest.TestCase):
     def test_validation_errors(self):
         _dut, _bfm, _spi, loader, *_ = self._pair()
         with self.assertRaises(ValueError):
-            loader.write_imem(128, [0x0000])
+            loader.write_imem(256, [0x0000])
         with self.assertRaises(ValueError):
-            loader.write_imem(127, [0x0000, 0x0001])
+            loader.write_imem(255, [0x0000, 0x0001])
         with self.assertRaises(ValueError):
             loader.read_imem(-1, 1)
         with self.assertRaises(ValueError):

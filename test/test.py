@@ -1336,3 +1336,44 @@ async def test_audit_ts_cnt_tdm_wait(dut):
     got = await wait_rx_bytes(host, 0, 1, timeout_cycles=400)
     assert got[0] >= 30, f"M3 FAIL: ts_cnt stalled during TDM wait! got={got[0]} (expected ~34)"
     dut._log.info(f"PASS: M3 ts_cnt ticked during TDM wait (delta={got[0]} real cycles for 17 SM0 instrs)!")
+
+
+@cocotb.test()
+async def test_sram_256x16_upper_bank(dut):
+    """Verify full 256x16 IHP SRAM IMEM: burst R/W and SM execution from addresses >= 192 (no aliasing)."""
+    host = await reset_and_init(dut)
+
+    # Distinct sentinel words at 0x00 and 0xC0 (192) to prove no 64/128-word aliasing
+    await host.write_imem(0x00, [0xBEEF, 0xCAFE])
+    upper_asm = """
+    .program upper_sram_exec
+    .sideset 0
+    .org 192
+    .jmp_base 192
+        SET X, 21
+        IN X, 8
+        PUSH BLOCK
+    done:
+        JMP done
+    """
+    prog = assemble(upper_asm)
+    await host.write_imem(192, prog.words)
+
+    rb_lo = await host.read_imem(0x00, 2)
+    rb_hi = await host.read_imem(192, len(prog.words))
+    assert rb_lo == [0xBEEF, 0xCAFE], f"SRAM lower bank corrupted: {[hex(x) for x in rb_lo]}"
+    assert rb_hi == prog.words, f"SRAM upper bank mismatch: {[hex(x) for x in rb_hi]} != {[hex(x) for x in prog.words]}"
+
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "in_right": 0,
+        "wrap_bot": 192, "wrap_top": 192 + len(prog.words) - 1,
+        "jmp_base": 192,
+    })
+    assert await host.read_csr(sm_csr(0, 0x08)) == 192, "CSR JMP_BASE did not preserve 8-bit address 192!"
+    await host.ctrl(0x08)
+    assert await host.read_csr(0x05) == 192, "SM0 PC readback did not preserve 8-bit address 192!"
+    await host.ctrl(0x01)
+
+    got = await wait_rx_bytes(host, 0, 1, timeout_cycles=400)
+    assert got == [21], f"SRAM upper bank execution failed: got {got}, expected [21]"
+    dut._log.info("PASS: 256x16 IHP SRAM upper bank R/W & SM execution @ 0xC0 (no aliasing)!")

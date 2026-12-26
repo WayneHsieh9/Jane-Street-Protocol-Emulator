@@ -18,7 +18,7 @@ from typing import Deque, Dict, List, Optional, Sequence, Tuple
 # Constants (mirror docs/architecture.md & src/cw_pkg.sv)
 # ---------------------------------------------------------------------------
 
-IMEM_DEPTH = 128
+IMEM_DEPTH = 256
 NUM_SM = 2
 FIFO_DEPTH = 4
 
@@ -811,16 +811,16 @@ class ChronoWireISS:
         if sm is not None:
             c = self.cfg[sm]
             if wrap_bot is not None:
-                c.wrap_bot = wrap_bot & 0x7F
+                c.wrap_bot = wrap_bot & 0xFF
                 self.ctx[sm].pc = c.wrap_bot
             else:
-                self.ctx[sm].pc = addr & 0x7F
+                self.ctx[sm].pc = addr & 0xFF
             if wrap_top is not None:
-                c.wrap_top = wrap_top & 0x7F
+                c.wrap_top = wrap_top & 0xFF
             if sideset_cnt is not None:
                 c.sideset_cnt = sideset_cnt & 0x3
             if jmp_base is not None:
-                c.jmp_base = jmp_base & 0x7F
+                c.jmp_base = jmp_base & 0xFF
 
     def push_tx(self, sm: int, data: int | Sequence[int] | bytes) -> bool:
         if isinstance(data, int):
@@ -884,11 +884,11 @@ class ChronoWireISS:
             c.jmp_pin = val & 0x0F
             c.od_en = bool((val >> 4) & 1)
         elif off == OFF_EXEC_WRAP:
-            c.wrap_top = val & 0x7F
+            c.wrap_top = val & 0xFF
         elif off == OFF_EXEC_WRAP2:
-            c.wrap_bot = val & 0x7F
+            c.wrap_bot = val & 0xFF
         elif off == OFF_JMP_BASE:
-            c.jmp_base = val & 0x7F
+            c.jmp_base = val & 0xFF
         elif off == OFF_SHIFT_CTRL:
             c.in_right = bool(val & 0x01)
             c.out_right = bool(val & 0x02)
@@ -956,9 +956,9 @@ class ChronoWireISS:
         if addr == CSR_GLB_LOOP_MAP:
             return (self.loop_map[0] & 0xF) | ((self.loop_map[1] & 0xF) << 4)
         if addr == CSR_SM0_PC:
-            return self.ctx[0].pc & 0x7F
+            return self.ctx[0].pc & 0xFF
         if addr == CSR_SM1_PC:
-            return self.ctx[1].pc & 0x7F
+            return self.ctx[1].pc & 0xFF
         if addr == CSR_FIFO_LVL_0:
             return ((self.rx_fifo[0].count & 0xF) << 4) | (self.tx_fifo[0].count & 0xF)
         if addr == CSR_FIFO_LVL_1:
@@ -984,11 +984,11 @@ class ChronoWireISS:
         if off == OFF_PIN_JMP:
             return (c.jmp_pin & 0xF) | ((1 if c.od_en else 0) << 4)
         if off == OFF_EXEC_WRAP:
-            return c.wrap_top & 0x7F
+            return c.wrap_top & 0xFF
         if off == OFF_EXEC_WRAP2:
-            return c.wrap_bot & 0x7F
+            return c.wrap_bot & 0xFF
         if off == OFF_JMP_BASE:
-            return c.jmp_base & 0x7F
+            return c.jmp_base & 0xFF
         if off == OFF_SHIFT_CTRL:
             return (
                 (1 if c.in_right else 0)
@@ -1171,7 +1171,7 @@ class ChronoWireISS:
             return
 
         # Fetch
-        instr = self.imem[ctx.pc & 0x7F]
+        instr = self.imem[ctx.pc & 0xFF]
         ctx.last_instr = instr
         op = (instr >> 13) & 0x7
         ss_del = (instr >> 8) & 0x1F
@@ -1187,7 +1187,7 @@ class ChronoWireISS:
 
         if op == OP_JMP:
             cond = (payload >> 5) & 0x7
-            target = (c.jmp_base + (payload & 0x1F)) & 0x7F
+            target = (c.jmp_base + (payload & 0x1F)) & 0xFF
             take = False
             if cond == 0:  # ALWAYS
                 take = True
@@ -1325,7 +1325,7 @@ class ChronoWireISS:
                 elif dst == 4:  # PINDIRS
                     self._apply_pindir_write(sm, c.out_base, c.out_cnt_m1 + 1, val)
                 elif dst == 5:  # PC
-                    next_pc = (c.jmp_base + (val & 0x1F)) & 0x7F
+                    next_pc = (c.jmp_base + (val & 0x1F)) & 0xFF
                     jumped = True
                 elif dst == 6:  # FE_TX
                     self.fe[sm].enqueue_tx_bits(val, cnt)
@@ -1482,11 +1482,11 @@ class ChronoWireISS:
         ctx.stalled = stalled
         if not stalled:
             if jumped:
-                ctx.pc = next_pc & 0x7F
+                ctx.pc = next_pc & 0xFF
             elif ctx.pc == c.wrap_top:
-                ctx.pc = c.wrap_bot & 0x7F
+                ctx.pc = c.wrap_bot & 0xFF
             else:
-                ctx.pc = (ctx.pc + 1) & 0x7F
+                ctx.pc = (ctx.pc + 1) & 0xFF
             ctx.delay_cnt = instr_delay
 
     # ------------------------------------------------------------------

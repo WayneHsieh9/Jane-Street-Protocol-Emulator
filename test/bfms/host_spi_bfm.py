@@ -78,7 +78,7 @@ CODEC_NRZI = 1
 CODEC_MANCH = 2
 
 # Sizing constants (must match src/cw_pkg.sv)
-IMEM_DEPTH = 128
+IMEM_DEPTH = 256
 NUM_SM = 2
 
 
@@ -285,7 +285,7 @@ class HostSpiBFM:
           out_cnt_m1, set_cnt_m1 (3b each), sideset_cnt (2b)
             (alternatively out_cnt / set_cnt in 1..8 are converted to -1 if *_m1 absent)
           jmp_pin (4b), od_en (1b)
-          wrap_top, wrap_bot, jmp_base (7b each)
+          wrap_top, wrap_bot, jmp_base (8b each)
           in_right, out_right, autopush, autopull (1b each), push_thresh (4b)
           codec_mode (2b), diff_en, inv_tx, inv_rx, fe_tx_en, fe_rx_en, dpll_en (1b each)
           stuff_n (3b), stuff_pol (1b), dpll_gain (3b)
@@ -318,9 +318,9 @@ class HostSpiBFM:
         jmp_pin = get("jmp_pin", 0) & 0xF
         od_en = get("od_en", 0) & 0x1
 
-        wrap_top = get("wrap_top", IMEM_DEPTH - 1) & 0x7F
-        wrap_bot = get("wrap_bot", 0) & 0x7F
-        jmp_base = get("jmp_base", 0) & 0x7F
+        wrap_top = get("wrap_top", IMEM_DEPTH - 1) & 0xFF
+        wrap_bot = get("wrap_bot", 0) & 0xFF
+        jmp_base = get("jmp_base", 0) & 0xFF
 
         shift_ctrl = (
             (get("in_right", 0) & 0x1)
@@ -373,7 +373,7 @@ class HostSpiBFM:
 
     async def read_sm_pc(self, sm: int) -> int:
         """Read current 7-bit PC for SM0 or SM1."""
-        return await self.read_csr(CSR_SM0_PC if sm == 0 else CSR_SM1_PC) & 0x7F
+        return await self.read_csr(CSR_SM0_PC if sm == 0 else CSR_SM1_PC) & 0xFF
 
     async def read_fifo_levels(self, sm: int) -> tuple[int, int]:
         """Return ``(rx_cnt, tx_cnt)`` for SM0 or SM1."""

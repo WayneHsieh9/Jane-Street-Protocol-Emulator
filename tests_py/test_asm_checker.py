@@ -263,7 +263,7 @@ class TestAsmChecker(unittest.TestCase):
         self.assertEqual(rc, 0)
         data = json.loads(buf_json.getvalue())
         self.assertEqual(data["imem_used"], 8)
-        self.assertEqual(data["imem_depth"], 64)
+        self.assertEqual(data["imem_depth"], 256)
         self.assertTrue(data["jmp_offset_ok"])
         self.assertTrue(data["wrap_ok"])
 

@@ -108,7 +108,7 @@ CODEC_NRZI = 1
 CODEC_MANCH = 2
 
 # Sizing constants
-IMEM_DEPTH = 128        # Protocol address range (cw_pkg::IMEM_DEPTH)
+IMEM_DEPTH = 256        # Protocol address range (cw_pkg::IMEM_DEPTH, 256x16 SRAM)
 IMEM_ACTIVE_DEPTH = 64  # Current FF-array instance in tt_um_wayne_protocol_emulator
 NUM_SM = 2
 FIFO_DEPTH = 4
@@ -440,9 +440,9 @@ class ChronoWireLoader:
         jmp_pin = get("jmp_pin", 0) & 0xF
         od_en = get("od_en", 0) & 0x1
 
-        wrap_top = get("wrap_top", IMEM_DEPTH - 1) & 0x7F
-        wrap_bot = get("wrap_bot", 0) & 0x7F
-        jmp_base = get("jmp_base", 0) & 0x7F
+        wrap_top = get("wrap_top", IMEM_DEPTH - 1) & 0xFF
+        wrap_bot = get("wrap_bot", 0) & 0xFF
+        jmp_base = get("jmp_base", 0) & 0xFF
 
         shift_ctrl = (
             (get("in_right", 0) & 0x1)
@@ -523,7 +523,7 @@ class ChronoWireLoader:
         """Read current 7-bit PC for SM0 or SM1."""
         if sm not in (0, 1):
             raise ValueError("sm must be 0 or 1, got %r" % (sm,))
-        return self.read_csr(CSR_SM0_PC if sm == 0 else CSR_SM1_PC) & 0x7F
+        return self.read_csr(CSR_SM0_PC if sm == 0 else CSR_SM1_PC) & 0xFF
 
     def read_glb_status(self):
         """Return ``(GLB_STATUS, GLB_STATUS2)``."""

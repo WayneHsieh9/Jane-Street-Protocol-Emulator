@@ -19,12 +19,11 @@ from typing import Dict, List, Optional, Sequence, Tuple
 # ---------------------------------------------------------------------------
 
 # IMEM sizing:
-#   - ACTIVE_IMEM_DEPTH = 64  : active FF instance in tt_um_wayne_protocol_emulator.sv
-#   - IMEM_DEPTH        = 128 : cw_pkg::IMEM_DEPTH (7-bit ISA/CSR seam)
-#   - IHP SRAM roadmap  = 256 : opt-in RM_IHPSG13_1P_256x16_c2_bm_bist scaffold
-ACTIVE_IMEM_DEPTH = 64
-IMEM_DEPTH = 128
-IMEM_ADDR_W = 7
+#   - ACTIVE_IMEM_DEPTH = 256 : IHP CMOS5L RM_IHPSG13_1P_256x16_c2_bm_bist SRAM macro
+#   - IMEM_DEPTH        = 256 : cw_pkg::IMEM_DEPTH (8-bit address space)
+ACTIVE_IMEM_DEPTH = 256
+IMEM_DEPTH = 256
+IMEM_ADDR_W = 8
 INSTR_W = 16
 
 # Opcodes [15:13]
