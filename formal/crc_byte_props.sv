@@ -131,9 +131,12 @@ module cw_crc_byte_formal (
       .reg_addr    (byte_addr),
       .reg_wdata   (byte_wdata),
       .reg_rdata   (byte_rdata),
-      .sm_bit_valid(byte_bv),
-      .sm_bit      (byte_b),
-      .sm_rst      (1'b0),
+      .sm_bit_valid  (byte_bv),
+      .sm_bit        (byte_b),
+      .sm_word_valid (1'b0),
+      .sm_word_data  (8'd0),
+      .sm_word_cnt_m1(3'd0),
+      .sm_rst        (1'b0),
       .crc_result  (byte_res),
       .crc_raw     (byte_raw)
   );
@@ -145,9 +148,12 @@ module cw_crc_byte_formal (
       .reg_addr    (cfg_addr),
       .reg_wdata   (cfg_wdata),
       .reg_rdata   (bit_rdata),
-      .sm_bit_valid(bit_bv),
-      .sm_bit      (bit_b),
-      .sm_rst      (1'b0),
+      .sm_bit_valid  (bit_bv),
+      .sm_bit        (bit_b),
+      .sm_word_valid (1'b0),
+      .sm_word_data  (8'd0),
+      .sm_word_cnt_m1(3'd0),
+      .sm_rst        (1'b0),
       .crc_result  (bit_res),
       .crc_raw     (bit_raw)
   );
@@ -160,9 +166,12 @@ module cw_crc_byte_formal (
       .reg_addr    (p_addr),
       .reg_wdata   (p_wdata),
       .reg_rdata   (prio_rdata),
-      .sm_bit_valid(p_bv),
-      .sm_bit      (sym_clash_bit),
-      .sm_rst      (p_sm_rst),
+      .sm_bit_valid  (p_bv),
+      .sm_bit        (sym_clash_bit),
+      .sm_word_valid (1'b0),
+      .sm_word_data  (8'd0),
+      .sm_word_cnt_m1(3'd0),
+      .sm_rst        (p_sm_rst),
       .crc_result  (prio_res),
       .crc_raw     (prio_raw)
   );
@@ -175,9 +184,12 @@ module cw_crc_byte_formal (
       .reg_addr    (p_addr),
       .reg_wdata   (p_wdata),
       .reg_rdata   (pref_rdata),
-      .sm_bit_valid(pref_bv),
-      .sm_bit      (sym_clash_bit),
-      .sm_rst      (p_sm_rst),
+      .sm_bit_valid  (pref_bv),
+      .sm_bit        (sym_clash_bit),
+      .sm_word_valid (1'b0),
+      .sm_word_data  (8'd0),
+      .sm_word_cnt_m1(3'd0),
+      .sm_rst        (p_sm_rst),
       .crc_result  (pref_res),
       .crc_raw     (pref_raw)
   );

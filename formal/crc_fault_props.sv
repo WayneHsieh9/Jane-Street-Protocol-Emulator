@@ -112,9 +112,12 @@ module cw_crc_fault_formal (
       .reg_addr    (c_addr),
       .reg_wdata   (c_wdata),
       .reg_rdata   (clean_rdata),
-      .sm_bit_valid(stim_bv),
-      .sm_bit      (sym_bit),
-      .sm_rst      (stim_rst),
+      .sm_bit_valid  (stim_bv),
+      .sm_bit        (sym_bit),
+      .sm_word_valid (1'b0),
+      .sm_word_data  (8'd0),
+      .sm_word_cnt_m1(3'd0),
+      .sm_rst        (stim_rst),
       .crc_result  (clean_res),
       .crc_raw     (clean_raw)
   );
@@ -126,9 +129,12 @@ module cw_crc_fault_formal (
       .reg_addr    (f_addr),
       .reg_wdata   (f_wdata),
       .reg_rdata   (fault_rdata),
-      .sm_bit_valid(stim_bv),
-      .sm_bit      (sym_bit),
-      .sm_rst      (stim_rst),
+      .sm_bit_valid  (stim_bv),
+      .sm_bit        (sym_bit),
+      .sm_word_valid (1'b0),
+      .sm_word_data  (8'd0),
+      .sm_word_cnt_m1(3'd0),
+      .sm_rst        (stim_rst),
       .crc_result  (fault_res),
       .crc_raw     (fault_raw)
   );

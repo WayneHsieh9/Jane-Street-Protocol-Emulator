@@ -32,9 +32,12 @@ module cw_crc_formal (
       .reg_addr    (reg_addr),
       .reg_wdata   (reg_wdata),
       .reg_rdata   (reg_rdata),
-      .sm_bit_valid(sm_bit_valid),
-      .sm_bit      (sm_bit),
-      .sm_rst      (sm_rst),
+      .sm_bit_valid  (sm_bit_valid),
+      .sm_bit        (sm_bit),
+      .sm_word_valid (1'b0),
+      .sm_word_data  (8'd0),
+      .sm_word_cnt_m1(3'd0),
+      .sm_rst        (sm_rst),
       .crc_result  (crc_result),
       .crc_raw     (crc_raw)
   );

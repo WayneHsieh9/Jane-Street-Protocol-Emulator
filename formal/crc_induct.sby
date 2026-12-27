@@ -20,7 +20,7 @@ smtbmc bitwuzla
 
 [script]
 read -formal -sv cw_pkg.sv
-read -formal -sv cw_crc_lfsr.sv
+read -formal -sv -DCW_FORMAL_NO_SM_WORD cw_crc_lfsr.sv
 read -formal -sv crc_induct_props.sv
 prep -top cw_crc_induct_formal
 

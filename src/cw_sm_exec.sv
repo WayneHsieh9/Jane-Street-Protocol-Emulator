@@ -66,6 +66,7 @@ module cw_sm_exec #(
   output logic [7:0]             fe_ev_consume,
   output logic                   fe_tx_valid,
   output logic [7:0]             fe_tx_data,
+  output logic [2:0]             fe_tx_cnt_m1,
   output logic                   fe_tx_bit_we,
   output logic                   fe_tx_bit_val,
   output logic                   fe_flush,
@@ -76,6 +77,7 @@ module cw_sm_exec #(
   input  logic [15:0]            crc_lo,
   output logic                   crc_wr,
   output logic [7:0]             crc_wdata,
+  output logic [2:0]             crc_cnt_m1,
   output logic                   crc_rst,
   output logic                   crc_sel_we,
   output logic                   crc_sel_hi,
@@ -93,6 +95,12 @@ module cw_sm_exec #(
   function automatic logic [15:0] bitrev16(input logic [15:0] v);
     for (int i = 0; i < 16; i++) begin
       bitrev16[i] = v[15 - i];
+    end
+  endfunction
+
+  function automatic logic [7:0] bitrev8(input logic [7:0] v);
+    for (int i = 0; i < 8; i++) begin
+      bitrev8[i] = v[7 - i];
     end
   endfunction
 
@@ -235,6 +243,7 @@ module cw_sm_exec #(
     fe_ev_consume    = 8'd0;
     fe_tx_valid      = 1'b0;
     fe_tx_data       = 8'd0;
+    fe_tx_cnt_m1     = 3'd0;
     fe_tx_bit_we     = 1'b0;
     fe_tx_bit_val    = 1'b0;
     fe_flush         = 1'b0;
@@ -243,6 +252,7 @@ module cw_sm_exec #(
 
     crc_wr           = 1'b0;
     crc_wdata        = 8'd0;
+    crc_cnt_m1       = 3'd0;
     crc_rst          = 1'b0;
     crc_sel_we       = 1'b0;
     crc_sel_hi       = 1'b0;
@@ -513,12 +523,18 @@ module cw_sm_exec #(
                   next_pc_override = cfg_jmp_base + {{(IMEM_ADDR_W-5){1'b0}}, out_val[4:0]};
                 end
                 cw_pkg::OUT_FE_TX: begin
-                  fe_tx_valid = 1'b1;
-                  fe_tx_data  = out_val[7:0];
+                  fe_tx_valid  = 1'b1;
+                  fe_tx_cnt_m1 = (cnt >= 5'd8) ? 3'd7 : (cnt[2:0] - 3'd1);
+                  fe_tx_data   = cfg_out_right
+                                 ? out_val[7:0]
+                                 : (bitrev8(out_val[7:0]) >> (3'd7 - fe_tx_cnt_m1));
                 end
                 cw_pkg::OUT_CRC: begin
-                  crc_wr    = 1'b1;
-                  crc_wdata = out_val[7:0];
+                  crc_wr     = 1'b1;
+                  crc_cnt_m1 = (cnt >= 5'd8) ? 3'd7 : (cnt[2:0] - 3'd1);
+                  crc_wdata  = cfg_out_right
+                               ? out_val[7:0]
+                               : (bitrev8(out_val[7:0]) >> (3'd7 - crc_cnt_m1));
                 end
                 default: ;
               endcase

@@ -81,6 +81,7 @@ module cw_sm_barrel #(
   input  logic                   fe_dpll_unlock0,  fe_dpll_unlock1,
   output logic                   fe_tx_valid0,     fe_tx_valid1,
   output logic [7:0]             fe_tx_data0,      fe_tx_data1,
+  output logic [2:0]             fe_tx_cnt_m10,    fe_tx_cnt_m11,
   output logic                   fe_tx_bit_we0,    fe_tx_bit_we1,
   output logic                   fe_tx_bit_val0,   fe_tx_bit_val1,
   output logic                   fe_flush0,        fe_flush1,
@@ -91,6 +92,7 @@ module cw_sm_barrel #(
   input  logic [15:0]            crc_lo,
   output logic                   crc_wr0,          crc_wr1,
   output logic [7:0]             crc_wdata0,       crc_wdata1,
+  output logic [2:0]             crc_cnt_m10,      crc_cnt_m11,
   output logic                   crc_rst0,         crc_rst1,
   output logic                   crc_sel_we,
   output logic                   crc_sel_hi,
@@ -238,9 +240,11 @@ module cw_sm_barrel #(
   wire        _unused_fe_ev_consume = &{ex_fe_ev_consume[6:4], ex_fe_ev_consume[2], 1'b0};
   wire        ex_fe_tx_valid, ex_fe_tx_bit_we, ex_fe_tx_bit_val;
   wire [7:0]  ex_fe_tx_data;
+  wire [2:0]  ex_fe_tx_cnt_m1;
   wire        ex_fe_flush, ex_fe_eop, ex_fe_clr_err;
   wire        ex_crc_wr, ex_crc_rst, ex_crc_sel_we, ex_crc_sel_hi;
   wire [7:0]  ex_crc_wdata;
+  wire [2:0]  ex_crc_cnt_m1;
   wire        ex_jmp_base_we;
   wire [4:0]  ex_jmp_base_wd;
   wire        ex_stalled;
@@ -292,6 +296,7 @@ module cw_sm_barrel #(
     .fe_ev_consume    (ex_fe_ev_consume),
     .fe_tx_valid      (ex_fe_tx_valid),
     .fe_tx_data       (ex_fe_tx_data),
+    .fe_tx_cnt_m1     (ex_fe_tx_cnt_m1),
     .fe_tx_bit_we     (ex_fe_tx_bit_we),
     .fe_tx_bit_val    (ex_fe_tx_bit_val),
     .fe_flush         (ex_fe_flush),
@@ -300,6 +305,7 @@ module cw_sm_barrel #(
     .crc_lo           (crc_lo),
     .crc_wr           (ex_crc_wr),
     .crc_wdata        (ex_crc_wdata),
+    .crc_cnt_m1       (ex_crc_cnt_m1),
     .crc_rst          (ex_crc_rst),
     .crc_sel_we       (ex_crc_sel_we),
     .crc_sel_hi       (ex_crc_sel_hi),
@@ -339,6 +345,8 @@ module cw_sm_barrel #(
   assign fe_tx_valid1   = sel1 && ex_fe_tx_valid;
   assign fe_tx_data0    = ex_fe_tx_data;
   assign fe_tx_data1    = ex_fe_tx_data;
+  assign fe_tx_cnt_m10  = ex_fe_tx_cnt_m1;
+  assign fe_tx_cnt_m11  = ex_fe_tx_cnt_m1;
   assign fe_tx_bit_we0  = sel0 && ex_fe_tx_bit_we;
   assign fe_tx_bit_we1  = sel1 && ex_fe_tx_bit_we;
   assign fe_tx_bit_val0 = ex_fe_tx_bit_val;
@@ -354,6 +362,8 @@ module cw_sm_barrel #(
   assign crc_wr1        = sel1 && ex_crc_wr;
   assign crc_wdata0     = ex_crc_wdata;
   assign crc_wdata1     = ex_crc_wdata;
+  assign crc_cnt_m10    = ex_crc_cnt_m1;
+  assign crc_cnt_m11    = ex_crc_cnt_m1;
   assign crc_rst0       = sel0 && ex_crc_rst;
   assign crc_rst1       = sel1 && ex_crc_rst;
   assign crc_sel_we     = (sel0 || sel1) && ex_crc_sel_we;

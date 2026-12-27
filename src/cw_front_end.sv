@@ -26,11 +26,13 @@ module cw_front_end (
   input  wire        clr_err,
 
   // Transmit interface (from SM)
-  input  wire        tx_valid,        // Upstream TX bit valid
-  input  wire        tx_bit,          // Upstream TX bit value
+  input  wire        tx_valid,        // Upstream TX word/bit valid
+  input  wire        tx_bit,          // Upstream TX bit 0 (first transmitted)
+  input  wire [6:0]  tx_data_hi,      // Upstream TX bits [7:1] (for multi-bit OUT FE_TX, N)
+  input  wire [2:0]  tx_cnt_m1,       // Bits to transmit minus 1 (0=1 bit, 7=8 bits)
   input  wire        tx_flush,        // Pulse: reset TX stuffer/codec/timing
   input  wire        tx_eop,          // Pulse: emit SE0 EOP (2b SE0 + 1b J)
-  output logic       tx_ready,        // Ready to accept tx_bit
+  output logic       tx_ready,        // Ready to accept tx_bit / tx_data_hi
 
   // Transmit pin outputs (to pin/loopback matrix)
   output logic       fe_out_val,      // 1 while FE TX is actively driving
@@ -113,6 +115,8 @@ module cw_front_end (
   logic [2:0]  tx_stuff_cnt;      // Consecutive match-bit counter (0..7)
   logic        tx_stuff_last_q;   // Previous TX bit for dual-polarity CAN stuffing
   logic        tx_stuff_pending;  // Insert complement bit before next data bit/EOP
+  logic [6:0]  tx_shift_q;        // Remaining bits [7:1] from multi-bit OUT FE_TX, N
+  logic [2:0]  tx_rem_q;          // Number of queued bits still in tx_shift_q (0..7)
   logic        tx_nrzi_state;     // Current NRZI / idle line level (1 = J/mark)
   logic        tx_cur_bit;        // Active bit level (for Manchester H1)
   logic        tx_out_reg;        // Uninverted TX output bit
@@ -129,10 +133,10 @@ module cw_front_end (
     tx_acc_reload      = tx_acc + tx_step_m1_q;
     tx_acc_reload_full = tx_acc + bit_period_m1_q;
 
-    // Ready whenever TX enabled and current bit/state can accept a new bit.
+    // Ready whenever TX enabled and current bit/word can accept a new bit/word.
     // Uses pre-decoded tx_tick_q so tx_acc[15:4] never feeds SM stall/FIFO paths.
     tx_ready = 1'b0;
-    if (fe_tx_en && !tx_eop_req && !tx_stuff_pending) begin
+    if (fe_tx_en && !tx_eop_req && !tx_stuff_pending && (tx_rem_q == 3'd0)) begin
       if (tx_state == TX_IDLE) begin
         tx_ready = 1'b1;
       end else if ((tx_state == TX_BIT) && tx_tick_q) begin
@@ -187,6 +191,8 @@ module cw_front_end (
       tx_stuff_cnt     <= 3'd0;
       tx_stuff_last_q  <= 1'b0;
       tx_stuff_pending <= 1'b0;
+      tx_shift_q       <= 7'd0;
+      tx_rem_q         <= 3'd0;
       tx_nrzi_state    <= 1'b1;
       tx_cur_bit       <= 1'b1;
       tx_out_reg       <= 1'b1;
@@ -200,6 +206,8 @@ module cw_front_end (
       tx_stuff_cnt     <= 3'd0;
       tx_stuff_last_q  <= 1'b0;
       tx_stuff_pending <= 1'b0;
+      tx_shift_q       <= 7'd0;
+      tx_rem_q         <= 3'd0;
       tx_nrzi_state    <= 1'b1;
       tx_cur_bit       <= 1'b1;
       tx_out_reg       <= 1'b1;
@@ -270,6 +278,8 @@ module cw_front_end (
               tx_stuff_cnt <= 3'd0;
             end
 
+            tx_shift_q <= tx_data_hi;
+            tx_rem_q   <= tx_cnt_m1;
             tx_cur_bit <= tx_bit;
             tx_out_reg <= codec_tx_next_line(codec_mode, tx_bit, tx_nrzi_state);
             if (codec_mode == cw_pkg::CODEC_NRZI) begin
@@ -296,7 +306,7 @@ module cw_front_end (
 
         TX_BIT: begin
           if (tx_tick_q) begin
-            // Emit any pending stuff bit before EOP or next data bit (USB 2.0)
+            // Emit any pending stuff bit before queued bits, EOP, or new word (USB 2.0)
             if (tx_stuff_pending) begin
               logic sbit;
               sbit             = stuff_both_pol ? ~tx_stuff_last_q : ~stuff_pol;
@@ -311,18 +321,22 @@ module cw_front_end (
               tx_acc    <= tx_acc_reload;
               tx_tick_q <= (tx_acc_reload[15:4] == 12'd0);
               tx_state  <= (codec_mode == cw_pkg::CODEC_MANCH) ? TX_MANCH_H0 : TX_BIT;
-            end else if (tx_eop || tx_eop_req) begin
-              tx_eop_req    <= 1'b0;
-              tx_se0_active <= 1'b1;
-              tx_eop_cnt    <= 2'd2;
-              tx_acc        <= tx_acc_reload_full;
-              tx_tick_q     <= (tx_acc_reload_full[15:4] == 12'd0);
-              tx_state      <= TX_EOP;
-            end else if (tx_valid) begin
+            end else if ((tx_rem_q != 3'd0) || (!(tx_eop || tx_eop_req) && tx_valid)) begin
+              logic next_b;
+              if (tx_rem_q != 3'd0) begin
+                next_b     = tx_shift_q[0];
+                tx_shift_q <= {1'b0, tx_shift_q[6:1]};
+                tx_rem_q   <= tx_rem_q - 3'd1;
+              end else begin
+                next_b     = tx_bit;
+                tx_shift_q <= tx_data_hi;
+                tx_rem_q   <= tx_cnt_m1;
+              end
+
               if (stuff_n != 3'd0) begin
                 if (stuff_both_pol) begin
-                  tx_stuff_last_q <= tx_bit;
-                  if ((tx_stuff_cnt != 3'd0) && (tx_bit == tx_stuff_last_q)) begin
+                  tx_stuff_last_q <= next_b;
+                  if ((tx_stuff_cnt != 3'd0) && (next_b == tx_stuff_last_q)) begin
                     if ((tx_stuff_cnt + 3'd1) == stuff_n) begin
                       tx_stuff_cnt     <= 3'd0;
                       tx_stuff_pending <= 1'b1;
@@ -335,7 +349,7 @@ module cw_front_end (
                   end else begin
                     tx_stuff_cnt <= 3'd1;
                   end
-                end else if (tx_bit == stuff_pol) begin
+                end else if (next_b == stuff_pol) begin
                   if ((tx_stuff_cnt + 3'd1) == stuff_n) begin
                     tx_stuff_cnt     <= 3'd0;
                     tx_stuff_pending <= 1'b1;
@@ -349,14 +363,21 @@ module cw_front_end (
                 tx_stuff_cnt <= 3'd0;
               end
 
-              tx_cur_bit <= tx_bit;
-              tx_out_reg <= codec_tx_next_line(codec_mode, tx_bit, tx_nrzi_state);
+              tx_cur_bit <= next_b;
+              tx_out_reg <= codec_tx_next_line(codec_mode, next_b, tx_nrzi_state);
               if (codec_mode == cw_pkg::CODEC_NRZI) begin
-                tx_nrzi_state <= codec_tx_next_line(codec_mode, tx_bit, tx_nrzi_state);
+                tx_nrzi_state <= codec_tx_next_line(codec_mode, next_b, tx_nrzi_state);
               end
               tx_acc    <= tx_acc_reload;
               tx_tick_q <= (tx_acc_reload[15:4] == 12'd0);
               tx_state  <= (codec_mode == cw_pkg::CODEC_MANCH) ? TX_MANCH_H0 : TX_BIT;
+            end else if (tx_eop || tx_eop_req) begin
+              tx_eop_req    <= 1'b0;
+              tx_se0_active <= 1'b1;
+              tx_eop_cnt    <= 2'd2;
+              tx_acc        <= tx_acc_reload_full;
+              tx_tick_q     <= (tx_acc_reload_full[15:4] == 12'd0);
+              tx_state      <= TX_EOP;
             end else begin
               tx_state  <= TX_IDLE;
               tx_acc    <= 16'd0;

@@ -75,27 +75,27 @@ module cw_crc_usb5_formal (
 
   cw_crc_lfsr dut_v0 (
       .clk(clk), .rst_n(rst_n), .reg_wr(cfg_wr), .reg_addr(cfg_addr), .reg_wdata(cfg_wdata),
-      .reg_rdata(rd0), .sm_bit_valid(bv_bit), .sm_bit(VEC0[bit_idx]), .sm_rst(1'b0),
+      .reg_rdata(rd0), .sm_bit_valid(bv_bit), .sm_bit(VEC0[bit_idx]), .sm_word_valid(1'b0), .sm_word_data(8'd0), .sm_word_cnt_m1(3'd0), .sm_rst(1'b0),
       .crc_result(res0), .crc_raw(raw0)
   );
   cw_crc_lfsr dut_v1 (
       .clk(clk), .rst_n(rst_n), .reg_wr(cfg_wr), .reg_addr(cfg_addr), .reg_wdata(cfg_wdata),
-      .reg_rdata(rd1), .sm_bit_valid(bv_bit), .sm_bit(VEC1[bit_idx]), .sm_rst(1'b0),
+      .reg_rdata(rd1), .sm_bit_valid(bv_bit), .sm_bit(VEC1[bit_idx]), .sm_word_valid(1'b0), .sm_word_data(8'd0), .sm_word_cnt_m1(3'd0), .sm_rst(1'b0),
       .crc_result(res1), .crc_raw(raw1)
   );
   cw_crc_lfsr dut_v2 (
       .clk(clk), .rst_n(rst_n), .reg_wr(cfg_wr), .reg_addr(cfg_addr), .reg_wdata(cfg_wdata),
-      .reg_rdata(rd2), .sm_bit_valid(bv_bit), .sm_bit(VEC2[bit_idx]), .sm_rst(1'b0),
+      .reg_rdata(rd2), .sm_bit_valid(bv_bit), .sm_bit(VEC2[bit_idx]), .sm_word_valid(1'b0), .sm_word_data(8'd0), .sm_word_cnt_m1(3'd0), .sm_rst(1'b0),
       .crc_result(res2), .crc_raw(raw2)
   );
   cw_crc_lfsr dut_v3 (
       .clk(clk), .rst_n(rst_n), .reg_wr(cfg_wr), .reg_addr(cfg_addr), .reg_wdata(cfg_wdata),
-      .reg_rdata(rd3), .sm_bit_valid(bv_bit), .sm_bit(VEC3[bit_idx]), .sm_rst(1'b0),
+      .reg_rdata(rd3), .sm_bit_valid(bv_bit), .sm_bit(VEC3[bit_idx]), .sm_word_valid(1'b0), .sm_word_data(8'd0), .sm_word_cnt_m1(3'd0), .sm_rst(1'b0),
       .crc_result(res3), .crc_raw(raw3)
   );
   cw_crc_lfsr dut_mix (
       .clk(clk), .rst_n(rst_n), .reg_wr(mix_wr), .reg_addr(mix_addr), .reg_wdata(mix_wdata),
-      .reg_rdata(rdm), .sm_bit_valid(mix_bv), .sm_bit(mix_bit), .sm_rst(1'b0),
+      .reg_rdata(rdm), .sm_bit_valid(mix_bv), .sm_bit(mix_bit), .sm_word_valid(1'b0), .sm_word_data(8'd0), .sm_word_cnt_m1(3'd0), .sm_rst(1'b0),
       .crc_result(resm), .crc_raw(rawm)
   );
 

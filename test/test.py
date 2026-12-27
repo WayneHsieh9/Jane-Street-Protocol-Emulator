@@ -1736,3 +1736,234 @@ async def test_v2_fractional_clkdiv(dut):
         f"PASS: P6 Q16.8 fractional clkdiv — DShot1200: {sum(runs_dshot)}/16 = 6.2500 clk/tick (0 ppm), "
         f"I2S48k: {sum(runs_i2s)}/32 = 19.53125 clk/tick (0 ppm)!"
     )
+
+
+@cocotb.test()
+async def test_v2_fe_tx_byte_nrzi_stuff_eop(dut):
+    """v2 (P5): Byte-wide OUT FE_TX, 8 with NRZI, bit-stuffing (0xFF), and queued CTRL FE_EOP."""
+    host = await reset_and_init(dut)
+
+    payload = [0xA4, 0xFF, 0x3F]  # bit0=0 starts NRZI edge; 0xFF forces mid-byte stuff; 0x3F triggers trailing stuff before EOP
+
+    # SM0: stream 3 bytes via ONE OUT FE_TX, 8 per byte, then queue CTRL FE_EOP immediately!
+    sm0_asm = """
+    .program fe_tx_byte
+    .sideset 0
+        SET X, 2
+    loop:
+        PULL BLOCK
+        OUT FE_TX, 8
+        JMP X-- loop
+        CTRL FE_EOP
+    done:
+        JMP done
+    """
+    # SM1: receive 3 bytes via FE RX, then wait for RX_EOP and assert IRQ 2
+    sm1_asm = """
+    .program fe_rx_byte
+    .sideset 0
+        SET X, 2
+    rx_loop:
+        WAIT 1 FE RX_BYTE
+        IN FE_RX, 8
+        PUSH BLOCK
+        JMP X-- rx_loop
+        WAIT 1 FE RX_EOP
+        IRQ 2
+    done:
+        JMP done
+    """
+    p0 = assemble(sm0_asm)
+    p1 = assemble(sm1_asm)
+    await host.write_imem(0, p0.words)
+    await host.write_imem(32, p1.words)
+
+    # diff_en=1, codec=NRZI(1), fe_tx_en=1, stuff_n=5, stuff_pol=1, period=10 clk/bit (0x00A0)
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "out_right": 1, "autopull": 0,
+        "wrap_bot": p0.wrap_bot, "wrap_top": p0.wrap_top, "jmp_base": 0,
+        "codec_mode": 1, "diff_en": 1, "fe_tx_en": 1,
+        "stuff_n": 5, "stuff_pol": 1, "fe_period_q8_4": 0x00A0, "fe_out_pin": 0,
+    })
+    # SM1: diff_en=1, codec=NRZI(1), fe_rx_en=1, dpll_en=1, stuff_n=5, stuff_pol=1, fe_in_pin=2
+    await host.load_sm_config(1, {
+        "clkdiv": 0, "in_right": 0,
+        "wrap_bot": 32 + p1.wrap_bot, "wrap_top": 32 + p1.wrap_top, "jmp_base": 32,
+        "codec_mode": 1, "diff_en": 1, "fe_rx_en": 1, "dpll_en": 1,
+        "stuff_n": 5, "stuff_pol": 1, "dpll_gain": 3, "fe_period_q8_4": 0x00A0, "fe_in_pin": 2,
+    })
+
+    # Idle J on differential RX input (uio[2]=D+=1, uio[3]=D-=0)
+    dut.uio_in.value = 0x04
+    await ClockCycles(dut.clk, 4)
+    await host.ctrl(0x18)  # soft_rst + clear IRQs
+
+    stop_wire = False
+
+    async def diff_wire_loop():
+        while not stop_wire:
+            dp = (int(dut.uio_out.value) >> 0) & 1
+            dm = (int(dut.uio_out.value) >> 1) & 1
+            dut.uio_in.value = (dp << 2) | (dm << 3)
+            await ClockCycles(dut.clk, 1)
+
+    await host.push_tx(0, payload)
+    wtask = cocotb.start_soon(diff_wire_loop())
+    await host.ctrl(0x03)  # enable SM0 + SM1
+    got = await wait_rx_bytes(host, 1, len(payload), timeout_cycles=1200)
+
+    # Wait for RX_EOP -> IRQ 2 (proves EOP waited until all 8 bits + trailing stuff bit drained!)
+    irq_seen = False
+    for _ in range(40):
+        irq = await host.read_csr(0x03)
+        if irq & (1 << 2):
+            irq_seen = True
+            break
+        await ClockCycles(dut.clk, 10)
+
+    csr02 = await host.read_csr(0x02)
+    stop_wire = True
+    await wtask
+
+    stuff_err1 = (csr02 >> 3) & 1
+    assert got == payload, f"P5 OUT FE_TX,8 loopback FAIL: {[hex(x) for x in got]} != {[hex(x) for x in payload]}"
+    assert stuff_err1 == 0, f"P5 OUT FE_TX,8 stuff_err=1 (CSR 0x02={hex(csr02)})"
+    assert irq_seen, "P5 OUT FE_TX,8 + CTRL FE_EOP did not deliver RX_EOP (IRQ 2)!"
+    dut._log.info(
+        f"PASS: P5 OUT FE_TX,8 NRZI+stuff+EOP loopback rx={[hex(x) for x in got]}, "
+        f"stuff_err=0, rx_eop IRQ2=1!"
+    )
+
+
+@cocotb.test()
+async def test_v2_crc_byte_lsb_msb_and_subbyte(dut):
+    """v2 (P5): Byte-wide OUT CRC, 8 (LSB & MSB-first) and sub-byte OUT CRC, 3 match golden CRCs."""
+    import zlib
+    host = await reset_and_init(dut)
+
+    msg = list(b"123456789")
+
+    # Helper to stream msg via OUT CRC, 8 (LSB or MSB-first) and push 4 CRC bytes
+    async def run_crc_byte(width, poly, init, xorout, ref_in, ref_out, out_right, data, tail_bits=None):
+        await host.crc_write(0x00, poly)
+        await host.crc_write(0x01, init)
+        await host.crc_write(0x02, xorout)
+        await host.crc_write(0x03, (width << 0) | (ref_in << 6) | (ref_out << 7))
+        await host.crc_write(0x05, 0)
+        n_full = len(data) - 1 if tail_bits else len(data)
+        tail_asm = f"PULL BLOCK\n            OUT CRC, {tail_bits}" if tail_bits else ""
+        sm0_asm = f"""
+        .program crc_byte_sm
+        .sideset 0
+            CTRL CRC_RST
+            SET X, {n_full - 1}
+        loop:
+            PULL BLOCK
+            OUT CRC, 8
+            JMP X-- loop
+            {tail_asm}
+            CTRL CRC_SEL_LO
+            MOV X, CRC_LO
+            MOV OSR, X
+            OUT Y, 8
+            IN Y, 8
+            PUSH BLOCK
+            OUT Y, 8
+            IN Y, 8
+            PUSH BLOCK
+            CTRL CRC_SEL_HI
+            MOV X, CRC_LO
+            MOV OSR, X
+            OUT Y, 8
+            IN Y, 8
+            PUSH BLOCK
+            OUT Y, 8
+            IN Y, 8
+            PUSH BLOCK
+        done:
+            JMP done
+        """
+        # Note: result readout below uses out_right=1 via MOV OSR, X; for MSB-first
+        # CRC feeding, read CRC via host REG_RESULT (after IRQ 0) to keep readout clean.
+        if not out_right:
+            sm0_asm = f"""
+            .program crc_byte_sm_msb
+            .sideset 0
+                CTRL CRC_RST
+                SET X, {len(data) - 1}
+            loop:
+                PULL BLOCK
+                OUT CRC, 8
+                JMP X-- loop
+                IRQ 0
+            done:
+                JMP done
+            """
+        p0 = assemble(sm0_asm)
+        await host.write_imem(0, p0.words)
+        await host.load_sm_config(0, {
+            "clkdiv": 0, "in_right": 0, "out_right": out_right,
+            "wrap_bot": p0.wrap_bot, "wrap_top": p0.wrap_top, "jmp_base": 0,
+        })
+        await host.ctrl(0x18)
+        # Push first 4 bytes before start, rest during run
+        await host.push_tx(0, data[:4])
+        await host.ctrl(0x01)
+        if len(data) > 4:
+            for b in data[4:]:
+                while (await host.read_csr(0x01)) & 0x04:  # tx_full[0]
+                    await ClockCycles(dut.clk, 2)
+                await host.push_tx(0, [b])
+        if out_right:
+            got = await wait_rx_bytes(host, 0, 4, timeout_cycles=800)
+            await host.ctrl(0x00)
+            return got[0] | (got[1] << 8) | (got[2] << 16) | (got[3] << 24)
+        else:
+            for _ in range(100):
+                if (await host.read_csr(0x03)) & 1:
+                    break
+                await ClockCycles(dut.clk, 10)
+            else:
+                raise AssertionError("Timed out waiting for IRQ 0 in MSB-first CRC test")
+            res = await host.crc_read(0x06)
+            await host.ctrl(0x00)
+            return res
+
+    # Case 1: IEEE CRC-32 (LSB-first, out_right=1, ref_in=1, ref_out=1) via OUT CRC, 8
+    exp_crc32 = zlib.crc32(bytes(msg)) & 0xFFFFFFFF  # 0xCBF43926
+    got_crc32 = await run_crc_byte(32, 0x04C11DB7, 0xFFFFFFFF, 0xFFFFFFFF, 1, 1, 1, msg)
+    assert got_crc32 == exp_crc32, f"P5 OUT CRC,8 LSB CRC-32 FAIL: {hex(got_crc32)} != {hex(exp_crc32)}"
+
+    # Case 2: CRC-16/CCITT-FALSE (MSB-first, out_right=0, ref_in=0, ref_out=0) via OUT CRC, 8
+    def crc16_ccitt_false(bs):
+        c = 0xFFFF
+        for b in bs:
+            c ^= b << 8
+            for _ in range(8):
+                c = ((c << 1) ^ 0x1021) & 0xFFFF if (c & 0x8000) else (c << 1) & 0xFFFF
+        return c
+
+    exp_ccitt = crc16_ccitt_false(msg)  # 0x29B1
+    got_ccitt = await run_crc_byte(16, 0x1021, 0xFFFF, 0x0000, 0, 0, 0, msg)
+    assert got_ccitt == exp_ccitt, f"P5 OUT CRC,8 MSB CRC-16/CCITT FAIL: {hex(got_ccitt)} != {hex(exp_ccitt)}"
+
+    # Case 3: Sub-byte mixed OUT CRC, 8 + OUT CRC, 3 (USB 2.0 CRC-5 token 11'h710)
+    def usb_crc5(val, nbits=11):
+        c = 0x1F
+        for i in range(nbits):
+            b = (val >> i) & 1
+            fb = ((c >> 4) ^ b) & 1
+            c = ((c << 1) ^ (0x05 if fb else 0)) & 0x1F
+        # Reflect 5 bits and XOR 0x1F
+        r = sum(((c >> i) & 1) << (4 - i) for i in range(5))
+        return r ^ 0x1F
+
+    tok = 0x710
+    exp_crc5 = usb_crc5(tok, 11)
+    got_crc5 = await run_crc_byte(5, 0x05, 0x1F, 0x1F, 1, 1, 1, [tok & 0xFF, (tok >> 8) & 0x07], tail_bits=3)
+    assert got_crc5 == exp_crc5, f"P5 mixed OUT CRC,8+3 USB CRC-5 FAIL: {hex(got_crc5)} != {hex(exp_crc5)}"
+
+    dut._log.info(
+        f"PASS: P5 OUT CRC,8/3 — CRC-32={hex(got_crc32)}, CRC-16/CCITT={hex(got_ccitt)}, "
+        f"USB CRC-5={hex(got_crc5)}!"
+    )

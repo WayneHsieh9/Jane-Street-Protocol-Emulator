@@ -13,9 +13,12 @@ module cw_crc_lfsr (
   input  wire [31:0]  reg_wdata,
   output logic [31:0] reg_rdata,
 
-  // Direct SM wire-speed single-bit feed (OUT CRC, 1 / CTRL CRC_RST)
+  // Direct SM wire-speed single-bit and registered multi-bit feed (OUT CRC, 1..8 / CTRL CRC_RST)
   input  wire         sm_bit_valid,
   input  wire         sm_bit,
+  input  wire         sm_word_valid,
+  input  wire [7:0]   sm_word_data,    // Transmission order: bit 0 fed first
+  input  wire [2:0]   sm_word_cnt_m1,  // Bits to feed minus 1 (0=1 bit, 7=8 bits)
   input  wire         sm_rst,
 
   // Continuous readback outputs
@@ -97,22 +100,41 @@ module cw_crc_lfsr (
     end
   endfunction
 
-  // Combinational next-state computation for 8-bit host feed and 1-bit SM feed
+  // Registered multi-bit SM CRC input (keeps 8-step XOR chain off cw_sm_exec path)
+  logic        sm_word_pend_q;
+  logic [7:0]  sm_word_data_q;
+  logic [2:0]  sm_word_cnt_q;
+
+  // Combinational next-state computation shared between host REG_DATA_IN and
+  // registered SM multi-bit feed (zero duplicated CRC XOR trees!)
+  wire         host_data_in_wr = reg_wr && (reg_addr == REG_DATA_IN);
   logic [31:0] byte_step_state;
+  logic [31:0] sm_word_state;
   logic [31:0] bit_step_state;
   logic [7:0]  din_byte;
+  logic        din_ref;
   integer      k;
 
   always_comb begin
-    din_byte        = reg_wdata[7:0];
+    if (!host_data_in_wr && sm_word_pend_q) begin
+      din_byte = sm_word_data_q;
+      din_ref  = 1'b1; // SM word is pre-ordered LSB-first (bit 0 transmitted first)
+    end else begin
+      din_byte = reg_wdata[7:0];
+      din_ref  = cfg_ref_in;
+    end
     byte_step_state = state_msb;
+    sm_word_state   = state_msb;
     for (k = 0; k < 8; k = k + 1) begin
       byte_step_state = crc_step1(
         byte_step_state,
         poly_msb_q,
-        cfg_ref_in ? din_byte[k] : din_byte[7 - k],
+        din_ref ? din_byte[k] : din_byte[7 - k],
         cfg_lfsr_mode
       );
+      if (k == {29'd0, sm_word_cnt_q}) begin
+        sm_word_state = byte_step_state;
+      end
     end
 
     bit_step_state = crc_step1(state_msb, poly_msb_q, sm_bit, cfg_lfsr_mode);
@@ -161,6 +183,9 @@ module cw_crc_lfsr (
       width_mask_q   <= 32'hFFFF_FFFF;
       poly_msb_q     <= 32'd0;
       init_msb_q     <= 32'd0;
+      sm_word_pend_q <= 1'b0;
+      sm_word_data_q <= 8'd0;
+      sm_word_cnt_q  <= 3'd0;
     end else begin
       // Register writes (keep pre-aligned derivatives synchronized)
       if (reg_wr) begin
@@ -191,13 +216,14 @@ module cw_crc_lfsr (
       end
 
       // State register update priority:
-      // 1. Direct SM reset (co-scheduled with host REG_CFG / REG_INIT writes
-      //    so the seed is always aligned to the effective new width)
+      // 1. Direct SM reset (co-scheduled with host REG_CFG / REG_INIT writes)
       // 2. Host INIT write (re-aligns to current or newly written width)
       // 3. Host CFG write that changes width (re-aligns seed to new width)
-      // 4. Host DATA_IN write (feeds 8 bits in 1 cycle)
-      // 5. Direct SM single-bit feed (OUT CRC, 1)
+      // 4. Host DATA_IN write (feeds 8 bits in 1 cycle; preserves any buffered SM word)
+      // 5. Buffered SM multi-bit feed (OUT CRC, 2..8; buffers any colliding SM feed)
+      // 6. Direct SM single-bit feed (OUT CRC, 1)
       if (sm_rst) begin
+        sm_word_pend_q <= 1'b0;
         if (reg_wr && (reg_addr == REG_INIT)) begin
           state_msb <= reg_wdata << shift_amt_q;
         end else if (reg_wr && (reg_addr == REG_CFG)) begin
@@ -206,19 +232,56 @@ module cw_crc_lfsr (
           state_msb <= init_msb_q;
         end
       end else if (reg_wr && (reg_addr == REG_INIT)) begin
-        state_msb <= reg_wdata << shift_amt_q;
+        sm_word_pend_q <= 1'b0;
+        state_msb      <= reg_wdata << shift_amt_q;
       end else if (reg_wr && (reg_addr == REG_CFG) && (wr_width_eff != width_eff_q)) begin
-        state_msb <= wr_init_msb;
-      end else if (reg_wr && (reg_addr == REG_DATA_IN)) begin
+        sm_word_pend_q <= 1'b0;
+        state_msb      <= wr_init_msb;
+      end else if (host_data_in_wr) begin
         state_msb <= byte_step_state;
+        if (sm_word_valid) begin
+          sm_word_pend_q <= 1'b1;
+          sm_word_data_q <= sm_word_data;
+          sm_word_cnt_q  <= sm_word_cnt_m1;
+        end
+      end else if (sm_word_pend_q) begin
+        state_msb <= sm_word_state;
+        if (sm_word_valid) begin
+          sm_word_pend_q <= 1'b1;
+          sm_word_data_q <= sm_word_data;
+          sm_word_cnt_q  <= sm_word_cnt_m1;
+        end else if (sm_bit_valid) begin
+          sm_word_pend_q <= 1'b1;
+          sm_word_data_q <= {7'd0, sm_bit};
+          sm_word_cnt_q  <= 3'd0;
+        end else begin
+          sm_word_pend_q <= 1'b0;
+        end
       end else if (sm_bit_valid) begin
         state_msb <= bit_step_state;
+        if (sm_word_valid) begin
+          sm_word_pend_q <= 1'b1;
+          sm_word_data_q <= sm_word_data;
+          sm_word_cnt_q  <= sm_word_cnt_m1;
+        end
+      end else if (sm_word_valid) begin
+        sm_word_pend_q <= 1'b1;
+        sm_word_data_q <= sm_word_data;
+        sm_word_cnt_q  <= sm_word_cnt_m1;
       end
     end
   end
 
   // Silence unused warning placeholder (keep module clean under -Wall)
   wire _unused_crc = &{1'b0, cw_pkg::IMEM_ADDR_W[0]};
+
+`ifdef CW_FORMAL_NO_SM_WORD
+  // Inductive strengthening lemma when wrapper ties sm_word_valid=0:
+  // checked in both basecase and induction step (zero assumptions added).
+  always @(posedge clk) begin
+    if (rst_n) assert (!sm_word_pend_q);
+  end
+`endif
 
 endmodule
 `default_nettype wire

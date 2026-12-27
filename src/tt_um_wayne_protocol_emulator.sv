@@ -235,6 +235,7 @@ module tt_um_wayne_protocol_emulator (
 
   logic                   sm_fe_tx_valid [NUM_SM];
   logic [7:0]             sm_fe_tx_data  [NUM_SM];
+  logic [2:0]             sm_fe_tx_cnt_m1[NUM_SM];
   logic                   sm_fe_tx_bit_we[NUM_SM];
   logic                   sm_fe_tx_bit_v [NUM_SM];
   logic                   sm_fe_flush    [NUM_SM];
@@ -243,6 +244,7 @@ module tt_um_wayne_protocol_emulator (
 
   logic                   sm_crc_wr      [NUM_SM];
   logic [7:0]             sm_crc_wdata   [NUM_SM];
+  logic [2:0]             sm_crc_cnt_m1  [NUM_SM];
   logic                   sm_crc_rst     [NUM_SM];
   logic                   sm_crc_sel_we, sm_crc_sel_hi, crc_hi_sel_q;
   logic [31:0]            crc_result, crc_raw;
@@ -461,22 +463,29 @@ module tt_um_wayne_protocol_emulator (
   // =========================================================================
   // Shared GF(2) CRC / LFSR / PRBS Engine (host priority > SM0 > SM1)
   // =========================================================================
-  wire sm_crc_bit_valid = sm_crc_wr[0] | sm_crc_wr[1];
-  wire sm_crc_bit       = sm_crc_wr[0] ? sm_crc_wdata[0][0] : sm_crc_wdata[1][0];
-  wire sm_crc_rst_any   = sm_crc_rst[0] | sm_crc_rst[1];
+  wire       sm_crc_any_wr    = sm_crc_wr[0] | sm_crc_wr[1];
+  wire [7:0] sm_crc_wdata_mux = sm_crc_wr[0] ? sm_crc_wdata[0] : sm_crc_wdata[1];
+  wire [2:0] sm_crc_cnt_mux   = sm_crc_wr[0] ? sm_crc_cnt_m1[0] : sm_crc_cnt_m1[1];
+  wire       sm_crc_bit_valid = sm_crc_any_wr && (sm_crc_cnt_mux == 3'd0);
+  wire       sm_crc_bit       = sm_crc_wdata_mux[0];
+  wire       sm_crc_word_v    = sm_crc_any_wr && (sm_crc_cnt_mux != 3'd0);
+  wire       sm_crc_rst_any   = sm_crc_rst[0] | sm_crc_rst[1];
 
   cw_crc_lfsr u_crc (
-    .clk          (clk),
-    .rst_n        (rst_n),
-    .reg_wr       (host_crc_wr),
-    .reg_addr     (host_crc_addr),
-    .reg_wdata    (host_crc_wdata),
-    .reg_rdata    (crc_reg_rdata),
-    .sm_bit_valid (sm_crc_bit_valid),
-    .sm_bit       (sm_crc_bit),
-    .sm_rst       (sm_crc_rst_any),
-    .crc_result   (crc_result),
-    .crc_raw      (crc_raw)
+    .clk            (clk),
+    .rst_n          (rst_n),
+    .reg_wr         (host_crc_wr),
+    .reg_addr       (host_crc_addr),
+    .reg_wdata      (host_crc_wdata),
+    .reg_rdata      (crc_reg_rdata),
+    .sm_bit_valid   (sm_crc_bit_valid),
+    .sm_bit         (sm_crc_bit),
+    .sm_word_valid  (sm_crc_word_v),
+    .sm_word_data   (sm_crc_wdata_mux),
+    .sm_word_cnt_m1 (sm_crc_cnt_mux),
+    .sm_rst         (sm_crc_rst_any),
+    .crc_result     (crc_result),
+    .crc_raw        (crc_raw)
   );
 
   // =========================================================================
@@ -640,8 +649,10 @@ module tt_um_wayne_protocol_emulator (
 
       wire [3:0] fe_in_p0 = cfg_fe_in_pin_q[g];
       wire [3:0] fe_in_p1 = cfg_fe_in_pin_q[g] + 4'd1;
-      wire fe_tx_v_in     = sm_fe_tx_valid[g] | sm_fe_tx_bit_we[g];
-      wire fe_tx_b_in     = sm_fe_tx_bit_we[g] ? sm_fe_tx_bit_v[g] : sm_fe_tx_data[g][0];
+      wire       fe_tx_v_in   = sm_fe_tx_valid[g] | sm_fe_tx_bit_we[g];
+      wire       fe_tx_b_in   = sm_fe_tx_bit_we[g] ? sm_fe_tx_bit_v[g] : sm_fe_tx_data[g][0];
+      wire [6:0] fe_tx_hi_in  = sm_fe_tx_bit_we[g] ? 7'd0 : sm_fe_tx_data[g][7:1];
+      wire [2:0] fe_tx_cnt_in = sm_fe_tx_bit_we[g] ? 3'd0 : sm_fe_tx_cnt_m1[g];
 
       cw_front_end u_fe (
         .clk            (clk),
@@ -661,6 +672,8 @@ module tt_um_wayne_protocol_emulator (
         .clr_err        (sm_fe_clr_err[g] | soft_rst_pulse),
         .tx_valid       (fe_tx_v_in),
         .tx_bit         (fe_tx_b_in),
+        .tx_data_hi     (fe_tx_hi_in),
+        .tx_cnt_m1      (fe_tx_cnt_in),
         .tx_flush       (sm_fe_flush[g] | soft_rst_pulse),
         .tx_eop         (sm_fe_eop[g]),
         .tx_ready       (fe_tx_ready[g]),
@@ -754,6 +767,7 @@ module tt_um_wayne_protocol_emulator (
     .fe_dpll_unlock0   (fe_dpll_unlock[0]),     .fe_dpll_unlock1   (fe_dpll_unlock[1]),
     .fe_tx_valid0      (sm_fe_tx_valid[0]),     .fe_tx_valid1      (sm_fe_tx_valid[1]),
     .fe_tx_data0       (sm_fe_tx_data[0]),      .fe_tx_data1       (sm_fe_tx_data[1]),
+    .fe_tx_cnt_m10     (sm_fe_tx_cnt_m1[0]),    .fe_tx_cnt_m11     (sm_fe_tx_cnt_m1[1]),
     .fe_tx_bit_we0     (sm_fe_tx_bit_we[0]),    .fe_tx_bit_we1     (sm_fe_tx_bit_we[1]),
     .fe_tx_bit_val0    (sm_fe_tx_bit_v[0]),     .fe_tx_bit_val1    (sm_fe_tx_bit_v[1]),
     .fe_flush0         (sm_fe_flush[0]),        .fe_flush1         (sm_fe_flush[1]),
@@ -762,6 +776,7 @@ module tt_um_wayne_protocol_emulator (
     .crc_lo            (crc_hi_sel_q ? crc_result[31:16] : crc_result[15:0]),
     .crc_wr0           (sm_crc_wr[0]),          .crc_wr1           (sm_crc_wr[1]),
     .crc_wdata0        (sm_crc_wdata[0]),       .crc_wdata1        (sm_crc_wdata[1]),
+    .crc_cnt_m10       (sm_crc_cnt_m1[0]),      .crc_cnt_m11       (sm_crc_cnt_m1[1]),
     .crc_rst0          (sm_crc_rst[0]),         .crc_rst1          (sm_crc_rst[1]),
     .crc_sel_we        (sm_crc_sel_we),         .crc_sel_hi        (sm_crc_sel_hi),
     .jmp_base_we0      (sm_jmp_base_we[0]),     .jmp_base_we1      (sm_jmp_base_we[1]),
