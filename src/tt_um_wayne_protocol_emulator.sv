@@ -126,6 +126,7 @@ module tt_um_wayne_protocol_emulator (
 
   // Per-SM config registers (flat arrays)
   logic [15:0] cfg_clkdiv_q       [NUM_SM];
+  logic [7:0]  cfg_clkdiv_frac_q  [NUM_SM];
   logic [3:0]  cfg_in_base_q      [NUM_SM];
   logic [3:0]  cfg_out_base_q     [NUM_SM];
   logic [3:0]  cfg_set_base_q     [NUM_SM];
@@ -269,6 +270,7 @@ module tt_um_wayne_protocol_emulator (
       crc_hi_sel_q     <= 1'b0;
       for (si = 0; si < NUM_SM; si = si + 1) begin
         cfg_clkdiv_q[si]       <= 16'd0;
+        cfg_clkdiv_frac_q[si]  <= 8'd0;
         cfg_in_base_q[si]      <= 4'd0;
         cfg_out_base_q[si]     <= 4'd0;
         cfg_set_base_q[si]     <= 4'd0;
@@ -333,6 +335,8 @@ module tt_um_wayne_protocol_emulator (
                                      | sm_irq_set[0] | sm_irq_set[1];
           8'h04: glb_loop_map_q   <= host_csr_wdata;
           8'h09: glb_slot_wheel_q <= host_csr_wdata;
+          8'h30: cfg_clkdiv_frac_q[0] <= host_csr_wdata;
+          8'h50: cfg_clkdiv_frac_q[1] <= host_csr_wdata;
           default: begin
             if ((host_csr_addr[7:4] == 4'h2) || (host_csr_addr[7:4] == 4'h4)) begin
               logic idx;
@@ -422,6 +426,8 @@ module tt_um_wayne_protocol_emulator (
       8'h07: host_csr_rdata = {1'b0, rx_count[0], 1'b0, tx_count[0]};
       8'h08: host_csr_rdata = {1'b0, rx_count[1], 1'b0, tx_count[1]};
       8'h09: host_csr_rdata = glb_slot_wheel_q;
+      8'h30: host_csr_rdata = cfg_clkdiv_frac_q[0];
+      8'h50: host_csr_rdata = cfg_clkdiv_frac_q[1];
       default: begin
         if ((host_csr_addr[7:4] == 4'h2) || (host_csr_addr[7:4] == 4'h4)) begin
           idx = host_csr_addr[6]; // 0x2x -> 0, 0x4x -> 1
@@ -708,6 +714,7 @@ module tt_um_wayne_protocol_emulator (
     .imem_addr         (barrel_imem_addr),
     .imem_rdata        (barrel_imem_rdata),
     .cfg0_clkdiv       (cfg_clkdiv_q[0]),       .cfg1_clkdiv       (cfg_clkdiv_q[1]),
+    .cfg0_clkdiv_frac  (cfg_clkdiv_frac_q[0]),  .cfg1_clkdiv_frac  (cfg_clkdiv_frac_q[1]),
     .cfg0_in_base      (cfg_in_base_q[0]),      .cfg1_in_base      (cfg_in_base_q[1]),
     .cfg0_out_base     (cfg_out_base_q[0]),     .cfg1_out_base     (cfg_out_base_q[1]),
     .cfg0_set_base     (cfg_set_base_q[0]),     .cfg1_set_base     (cfg_set_base_q[1]),

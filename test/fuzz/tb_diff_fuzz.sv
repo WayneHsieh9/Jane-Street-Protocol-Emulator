@@ -274,6 +274,7 @@ module tb_diff_fuzz (
     .imem_addr         (barrel_imem_addr),
     .imem_rdata        (barrel_imem_rdata),
     .cfg0_clkdiv       (cfg_clkdiv_q[0]),       .cfg1_clkdiv       (cfg_clkdiv_q[1]),
+    .cfg0_clkdiv_frac  (8'd0),                  .cfg1_clkdiv_frac  (8'd0),
     .cfg0_in_base      (cfg_in_base_q[0]),      .cfg1_in_base      (cfg_in_base_q[1]),
     .cfg0_out_base     (cfg_out_base_q[0]),     .cfg1_out_base     (cfg_out_base_q[1]),
     .cfg0_set_base     (cfg_set_base_q[0]),     .cfg1_set_base     (cfg_set_base_q[1]),

@@ -45,6 +45,8 @@ CSR_FIFO_LVL_1 = 0x08
 # Per-SM CSR bases and offsets
 CSR_SM0_BASE = 0x20
 CSR_SM1_BASE = 0x40
+CSR_SM0_CLKDIV_FRAC = 0x30
+CSR_SM1_CLKDIV_FRAC = 0x50
 CSR_SM_CLKDIV_LO = 0x00
 CSR_SM_CLKDIV_HI = 0x01
 CSR_SM_PIN_BASE = 0x02
@@ -371,6 +373,9 @@ class HostSpiBFM:
         ]
         for off, val in writes:
             await self.write_csr(base + off, val)
+        if "clkdiv_frac" in cfg:
+            frac_csr = CSR_SM0_CLKDIV_FRAC if sm == 0 else CSR_SM1_CLKDIV_FRAC
+            await self.write_csr(frac_csr, get("clkdiv_frac", 0) & 0xFF)
 
     async def read_sm_pc(self, sm: int) -> int:
         """Read current 7-bit PC for SM0 or SM1."""

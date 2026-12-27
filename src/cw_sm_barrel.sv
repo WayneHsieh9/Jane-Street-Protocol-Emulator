@@ -33,6 +33,7 @@ module cw_sm_barrel #(
 
   // Per-SM CSR config (SM0 = suffix 0, SM1 = suffix 1)
   input  logic [15:0]            cfg0_clkdiv,      cfg1_clkdiv,
+  input  logic [7:0]             cfg0_clkdiv_frac, cfg1_clkdiv_frac,
   input  logic [3:0]             cfg0_in_base,     cfg1_in_base,
   input  logic [3:0]             cfg0_out_base,    cfg1_out_base,
   input  logic [3:0]             cfg0_set_base,    cfg1_set_base,
@@ -121,6 +122,15 @@ module cw_sm_barrel #(
   logic [1:0]      fe_eop_pend_q;
   // Pre-decoded (ctx*_q.clkdiv_cnt == 0) flags to keep 16-bit compare off critical path
   logic [1:0]      clkdiv_zero_q;
+  // Q16.8 fractional clkdiv phase accumulators (1/256 clk resolution, 0 = integer mode)
+  logic [7:0]      frac_acc0_q, frac_acc1_q;
+
+  wire [8:0]  frac_sum0 = {1'b0, frac_acc0_q} + {1'b0, cfg0_clkdiv_frac};
+  wire [8:0]  frac_sum1 = {1'b0, frac_acc1_q} + {1'b0, cfg1_clkdiv_frac};
+  wire [15:0] clkdiv_reload0 = (frac_sum0[8] && (cfg0_clkdiv != 16'hFFFF))
+                               ? (cfg0_clkdiv + 16'd1) : cfg0_clkdiv;
+  wire [15:0] clkdiv_reload1 = (frac_sum1[8] && (cfg1_clkdiv != 16'hFFFF))
+                               ? (cfg1_clkdiv + 16'd1) : cfg1_clkdiv;
 
   // Stage 1 -> Stage 2 Fetch/Execute pipeline registers
   // (SRAM A_DOUT serves as the registered instruction register directly)
@@ -374,6 +384,8 @@ module cw_sm_barrel #(
       fe_edge_pend_q    <= 2'b00;
       fe_eop_pend_q     <= 2'b00;
       clkdiv_zero_q     <= 2'b11;
+      frac_acc0_q       <= 8'd0;
+      frac_acc1_q       <= 8'd0;
       exec_valid_q      <= 1'b0;
       exec_is_step_q    <= 1'b0;
       act_sm_q          <= 1'b0;
@@ -389,6 +401,8 @@ module cw_sm_barrel #(
       fe_edge_pend_q    <= 2'b00;
       fe_eop_pend_q     <= 2'b00;
       clkdiv_zero_q     <= 2'b11;
+      frac_acc0_q       <= 8'd0;
+      frac_acc1_q       <= 8'd0;
       exec_valid_q      <= 1'b0;
       exec_is_step_q    <= 1'b0;
       act_sm_q          <= 1'b0;
@@ -457,8 +471,9 @@ module cw_sm_barrel #(
       end
 
       if (fetch_sel0) begin
-        ctx0_q.clkdiv_cnt <= cfg0_clkdiv;
-        clkdiv_zero_q[0]  <= (cfg0_clkdiv == 16'd0);
+        ctx0_q.clkdiv_cnt <= clkdiv_reload0;
+        clkdiv_zero_q[0]  <= (clkdiv_reload0 == 16'd0);
+        frac_acc0_q       <= frac_sum0[7:0];
       end else if (en[0] && !clkdiv_zero_q[0]) begin
         ctx0_q.clkdiv_cnt <= ctx0_q.clkdiv_cnt - 16'd1;
         clkdiv_zero_q[0]  <= (ctx0_q.clkdiv_cnt == 16'd1);
@@ -474,8 +489,9 @@ module cw_sm_barrel #(
       end
 
       if (fetch_sel1) begin
-        ctx1_q.clkdiv_cnt <= cfg1_clkdiv;
-        clkdiv_zero_q[1]  <= (cfg1_clkdiv == 16'd0);
+        ctx1_q.clkdiv_cnt <= clkdiv_reload1;
+        clkdiv_zero_q[1]  <= (clkdiv_reload1 == 16'd0);
+        frac_acc1_q       <= frac_sum1[7:0];
       end else if (en[1] && !clkdiv_zero_q[1]) begin
         ctx1_q.clkdiv_cnt <= ctx1_q.clkdiv_cnt - 16'd1;
         clkdiv_zero_q[1]  <= (ctx1_q.clkdiv_cnt == 16'd1);

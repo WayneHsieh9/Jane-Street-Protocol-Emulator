@@ -1661,3 +1661,78 @@ async def test_v2_crc_hi_sel_and_status_sel(dut):
     got_crc = got[0] | (got[1] << 8) | (got[2] << 16) | (got[3] << 24)
     assert got_crc == exp_crc, f"P2 CRC_SEL_HI/LO FAIL: got {hex(got_crc)}, expected {hex(exp_crc)}"
     dut._log.info(f"PASS: P2 full 32-bit CRC-32/IEEE read by SM via CRC_SEL_LO/HI = {hex(got_crc)}!")
+
+
+@cocotb.test()
+async def test_v2_fractional_clkdiv(dut):
+    """v2 (P6): Q16.8 fractional clkdiv (CSR 0x30/0x50) hits exact 6.25 and 19.53125 clk/tick."""
+    host = await reset_and_init(dut)
+
+    # Toggle uo_out[1] (pin 9) every single instruction (no extra delay)
+    tog_asm = """
+    .program frac_toggle
+    .sideset 0
+    .wrap_target
+        SET PINS, 1
+        SET PINS, 0
+    .wrap
+    """
+    prog = assemble(tog_asm)
+    await host.write_imem(0, prog.words)
+
+    async def measure_run_lengths(n_edges: int):
+        runs = []
+        prev = (int(dut.uo_out.value) >> 1) & 1
+        cur = 0
+        started = False
+        for _ in range(2000):
+            v = (int(dut.uo_out.value) >> 1) & 1
+            if v == prev:
+                cur += 1
+            else:
+                if started:
+                    runs.append(cur)
+                    if len(runs) >= n_edges:
+                        return runs
+                started = True
+                prev = v
+                cur = 1
+            await ClockCycles(dut.clk, 1)
+        raise AssertionError(f"Timed out capturing {n_edges} edges (got {runs})")
+
+    # Case 1: DShot1200 tick rate @ 60 MHz -> clkdiv=5, frac=64/256 (0.25) = EXACT 6.25 clk/tick!
+    await host.load_sm_config(0, {
+        "clkdiv": 5, "clkdiv_frac": 64,
+        "set_base": 9, "set_cnt": 1,
+        "wrap_bot": prog.wrap_bot, "wrap_top": prog.wrap_top, "jmp_base": 0,
+    })
+    assert await host.read_csr(0x30) == 64, "CSR 0x30 (SM0 clkdiv_frac) readback failed!"
+    await host.ctrl(0x08)
+    await host.ctrl(0x01)
+    runs_dshot = await measure_run_lengths(16)
+    await host.ctrl(0x00)
+    assert set(runs_dshot) <= {6, 7}, f"P6 DShot1200 unexpected run lengths: {runs_dshot}"
+    assert sum(runs_dshot) == 100, f"P6 DShot1200 16 ticks must take EXACTLY 100 cyc (6.25 avg), got {sum(runs_dshot)} ({runs_dshot})"
+
+    # Case 2: I2S 48.000 kHz stereo BCLK-half @ 60 MHz -> clkdiv=18, frac=136/256 (0.53125) = EXACT 19.53125 clk/tick!
+    await host.load_sm_config(0, {
+        "clkdiv": 18, "clkdiv_frac": 136,
+        "set_base": 9, "set_cnt": 1,
+        "wrap_bot": prog.wrap_bot, "wrap_top": prog.wrap_top, "jmp_base": 0,
+    })
+    assert await host.read_csr(0x30) == 136, "CSR 0x30 readback failed for I2S!"
+    await host.ctrl(0x08)
+    await host.ctrl(0x01)
+    runs_i2s = await measure_run_lengths(32)
+    await host.ctrl(0x00)
+    assert set(runs_i2s) <= {19, 20}, f"P6 I2S48k unexpected run lengths: {runs_i2s}"
+    assert sum(runs_i2s) == 625, f"P6 I2S48k 32 ticks must take EXACTLY 625 cyc (19.53125 avg), got {sum(runs_i2s)} ({runs_i2s})"
+
+    # Case 3: SM1 CSR 0x50 readback sanity
+    await host.write_csr(0x50, 0xA5)
+    assert await host.read_csr(0x50) == 0xA5, "CSR 0x50 (SM1 clkdiv_frac) readback failed!"
+
+    dut._log.info(
+        f"PASS: P6 Q16.8 fractional clkdiv — DShot1200: {sum(runs_dshot)}/16 = 6.2500 clk/tick (0 ppm), "
+        f"I2S48k: {sum(runs_i2s)}/32 = 19.53125 clk/tick (0 ppm)!"
+    )

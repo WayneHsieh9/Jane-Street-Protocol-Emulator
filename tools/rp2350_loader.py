@@ -75,6 +75,8 @@ SLOT_WHEEL_FIXED_50_50 = 0x0A  # auto_skip=0, strict [SM0, SM1, SM0, SM1]
 # Per-SM CSR bases and offsets
 CSR_SM0_BASE = 0x20
 CSR_SM1_BASE = 0x40
+CSR_SM0_CLKDIV_FRAC = 0x30
+CSR_SM1_CLKDIV_FRAC = 0x50
 CSR_SM_CLKDIV_LO = 0x00
 CSR_SM_CLKDIV_HI = 0x01
 CSR_SM_PIN_BASE = 0x02
@@ -492,6 +494,9 @@ class ChronoWireLoader:
         )
         for off, val in writes:
             self.write_csr(base + off, val)
+        if "clkdiv_frac" in cfg:
+            frac_csr = CSR_SM0_CLKDIV_FRAC if sm == 0 else CSR_SM1_CLKDIV_FRAC
+            self.write_csr(frac_csr, get("clkdiv_frac", 0) & 0xFF)
 
     def reset_chip(self, hold_ms=1, settle_ms=1, enable=True, soft=False):
         """Reset ChronoWire via hardware ``rst_n`` pin (if attached) or ``CTRL_SOFT_RST``.
