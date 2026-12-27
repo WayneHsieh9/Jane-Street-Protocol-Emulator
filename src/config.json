@@ -17,8 +17,8 @@
   "SYNTH_SHARE_RESOURCES": 0,
   "SYNTH_STRATEGY": "DELAY 0",
 
-  "//": "CLOCK_PERIOD - 16.667 ns (60 MHz) target with delay-oriented synthesis and resizer margins.",
-  "CLOCK_PERIOD": 16.667,
+  "//": "CLOCK_PERIOD - 20.0 ns (50 MHz) target for 256x16 SRAM macro build (slow corner Fmax 53.81 MHz).",
+  "CLOCK_PERIOD": 20.0,
 
   "//": "Setup/hold slack margins - slightly overfix timing during placement and global routing.",
   "PL_TIMING_DRIVEN": 1,
@@ -46,7 +46,9 @@
   "meta": {
     "flow": "Classic",
     "substituting_steps": {
-      "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes"
+      "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes",
+      "+OpenROAD.STAPostPNR": "Project.SramPsmView",
+      "+OpenROAD.IRDropReport": "Project.SramPsmRestore"
     }
   },
   "MACROS": {
