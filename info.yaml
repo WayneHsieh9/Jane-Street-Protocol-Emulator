@@ -18,6 +18,7 @@ project:
     - "sram_bb.v"
     - "cw_imem_sram.sv"
     - "cw_fifo.sv"
+    - "cw_edge_cap.sv"
     - "cw_host_spi.sv"
     - "cw_front_end.sv"
     - "cw_crc_lfsr.sv"
