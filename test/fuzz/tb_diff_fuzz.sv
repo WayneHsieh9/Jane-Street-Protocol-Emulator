@@ -1,7 +1,8 @@
 // Differential Fuzzing Testbench Wrapper for ChronoWire
-// Instantiates the real RTL execution stack (cw_imem + 4x cw_fifo +
-// cw_sm_barrel + cw_crc_lfsr) plus the minimal pin latch, IRQ matrix, and
-// SET JMP_BASE_LO writeback mirroring tt_um_wayne_protocol_emulator.sv.
+// Instantiates the real RTL execution stack (cw_imem_sram + 4x cw_fifo +
+// cw_sm_barrel + cw_crc_lfsr) plus the minimal pin latch, IRQ matrix,
+// crc_hi_sel_q, and SET JMP_BASE_LO writeback mirroring
+// tt_um_wayne_protocol_emulator.sv.
 //
 // SPDX-License-Identifier: Apache-2.0
 `default_nettype none
@@ -16,10 +17,15 @@ module tb_diff_fuzz (
   input  logic [3:0]  wheel_cfg,
   input  logic        auto_skip,
 
-  // Host IMEM write port
+  // Host IMEM write port (256 x 16 IHP SRAM macro)
   input  logic        imem_wr,
-  input  logic [6:0]  imem_waddr,
+  input  logic [7:0]  imem_waddr,
   input  logic [15:0] imem_wdata,
+
+  // Host CRC register write port (for configuring CRC engine in fuzz tests)
+  input  logic        crc_reg_wr,
+  input  logic [2:0]  crc_reg_addr,
+  input  logic [31:0] crc_reg_wdata,
 
   // Host FIFO push/pop ports
   input  logic        host_tx_push0,
@@ -41,6 +47,7 @@ module tb_diff_fuzz (
   // Per-SM CSR config load (written while soft_rst=0, en=0, or loaded before run)
   input  logic        cfg_load,
   input  logic [15:0] in_cfg0_clkdiv,      in_cfg1_clkdiv,
+  input  logic [7:0]  in_cfg0_clkdiv_frac, in_cfg1_clkdiv_frac,
   input  logic [3:0]  in_cfg0_in_base,     in_cfg1_in_base,
   input  logic [3:0]  in_cfg0_out_base,    in_cfg1_out_base,
   input  logic [3:0]  in_cfg0_set_base,    in_cfg1_set_base,
@@ -50,9 +57,9 @@ module tb_diff_fuzz (
   input  logic [1:0]  in_cfg0_sideset_cnt, in_cfg1_sideset_cnt,
   input  logic [3:0]  in_cfg0_jmp_pin,     in_cfg1_jmp_pin,
   input  logic        in_cfg0_od_en,       in_cfg1_od_en,
-  input  logic [6:0]  in_cfg0_wrap_top,    in_cfg1_wrap_top,
-  input  logic [6:0]  in_cfg0_wrap_bot,    in_cfg1_wrap_bot,
-  input  logic [6:0]  in_cfg0_jmp_base,    in_cfg1_jmp_base,
+  input  logic [7:0]  in_cfg0_wrap_top,    in_cfg1_wrap_top,
+  input  logic [7:0]  in_cfg0_wrap_bot,    in_cfg1_wrap_bot,
+  input  logic [7:0]  in_cfg0_jmp_base,    in_cfg1_jmp_base,
   input  logic        in_cfg0_in_right,    in_cfg1_in_right,
   input  logic        in_cfg0_out_right,   in_cfg1_out_right,
   input  logic        in_cfg0_autopush,    in_cfg1_autopush,
@@ -67,14 +74,14 @@ module tb_diff_fuzz (
   input  logic [7:0]  fe_rx_data1,
 
   // Architectural state readback (flat vectors for Icarus portability)
-  output logic [134:0] dbg_ctx0,
-  output logic [134:0] dbg_ctx1,
+  output logic [135:0] dbg_ctx0,
+  output logic [135:0] dbg_ctx1,
   output logic [15:0]  dbg_out_bus,
   output logic [7:0]   dbg_uio_oe,
   output logic [7:0]   dbg_uio_in,
   output logic [7:0]   dbg_glb_irq,
-  output logic [6:0]   dbg_jmp_base0,
-  output logic [6:0]   dbg_jmp_base1,
+  output logic [7:0]   dbg_jmp_base0,
+  output logic [7:0]   dbg_jmp_base1,
 
   // FIFO contents readback (flat packed mem + pointers + count)
   output logic [31:0]  dbg_tx0_mem,
@@ -90,17 +97,25 @@ module tb_diff_fuzz (
   output logic [1:0]   dbg_rx1_rptr,
   output logic [2:0]   dbg_rx1_cnt,
 
-  // Step status
+  // Step & CRC status
   output logic         dbg_stalled0,
   output logic         dbg_stalled1,
   output logic         dbg_active_sm,
-  output logic [31:0]  dbg_crc_result
+  output logic         dbg_crc_hi_sel,
+  output logic [31:0]  dbg_crc_result,
+  output logic [31:0]  dbg_crc_raw
 );
+
+  /* verilator lint_off VARHIDDEN */
+  localparam int IMEM_ADDR_W = cw_pkg::IMEM_ADDR_W;
+  localparam int INSTR_W     = cw_pkg::INSTR_W;
+  /* verilator lint_on VARHIDDEN */
 
   // -------------------------------------------------------------------------
   // Registered per-SM CSRs (with SET JMP_BASE_LO writeback)
   // -------------------------------------------------------------------------
   logic [15:0] cfg_clkdiv_q       [2];
+  logic [7:0]  cfg_clkdiv_frac_q  [2];
   logic [3:0]  cfg_in_base_q      [2];
   logic [3:0]  cfg_out_base_q     [2];
   logic [3:0]  cfg_set_base_q     [2];
@@ -110,9 +125,9 @@ module tb_diff_fuzz (
   logic [1:0]  cfg_sideset_cnt_q  [2];
   logic [3:0]  cfg_jmp_pin_q      [2];
   logic        cfg_od_en_q        [2];
-  logic [6:0]  cfg_wrap_top_q     [2];
-  logic [6:0]  cfg_wrap_bot_q     [2];
-  logic [6:0]  cfg_jmp_base_q     [2];
+  logic [7:0]  cfg_wrap_top_q     [2];
+  logic [7:0]  cfg_wrap_bot_q     [2];
+  logic [7:0]  cfg_jmp_base_q     [2];
   logic        cfg_in_right_q     [2];
   logic        cfg_out_right_q    [2];
   logic        cfg_autopush_q     [2];
@@ -123,12 +138,16 @@ module tb_diff_fuzz (
   logic [7:0]  glb_irq_q;
   logic [15:0] out_bus_q;
   logic [7:0]  uio_oe_q;
+  logic        crc_hi_sel_q;
 
-  // Barrel signals
-  logic [6:0]  barrel_imem_addr;
-  logic [15:0] barrel_imem_rdata;
-  logic [15:0] unused_host_rdata;
-  logic [15:0] unused_sm1_rdata;
+  // Barrel <-> IMEM signals
+  logic                   barrel_imem_ren;
+  logic [IMEM_ADDR_W-1:0] barrel_imem_addr;
+  logic [INSTR_W-1:0]     barrel_imem_rdata;
+  logic                   host_imem_gnt, host_imem_rvalid;
+  logic                   sm_imem_gnt, sm_imem_rvalid;
+  logic [INSTR_W-1:0]     unused_host_rdata;
+  wire                    host_imem_busy = imem_wr;
 
   logic [15:0] sm_pin_out_val0, sm_pin_out_val1;
   logic [15:0] sm_pin_out_we0,  sm_pin_out_we1;
@@ -152,6 +171,7 @@ module tb_diff_fuzz (
 
   logic        sm_fe_tx_valid0, sm_fe_tx_valid1;
   logic [7:0]  sm_fe_tx_data0,  sm_fe_tx_data1;
+  logic [2:0]  sm_fe_tx_cnt_m10, sm_fe_tx_cnt_m11;
   logic        sm_fe_tx_bit_we0, sm_fe_tx_bit_we1;
   logic        sm_fe_tx_bit_val0, sm_fe_tx_bit_val1;
   logic        sm_fe_flush0, sm_fe_flush1;
@@ -160,34 +180,38 @@ module tb_diff_fuzz (
 
   logic        sm_crc_wr0, sm_crc_wr1;
   logic [7:0]  sm_crc_wdata0, sm_crc_wdata1;
+  logic [2:0]  sm_crc_cnt_m10, sm_crc_cnt_m11;
   logic        sm_crc_rst0, sm_crc_rst1;
+  logic        sm_crc_sel_we, sm_crc_sel_hi;
   logic [31:0] crc_reg_rdata, crc_result, crc_raw;
 
   logic        sm_jmp_base_we0, sm_jmp_base_we1;
   logic [4:0]  sm_jmp_base_wd0, sm_jmp_base_wd1;
 
-  logic [6:0]  sm_pc_out0, sm_pc_out1;
-  logic        sm_running0, sm_running1;
+  logic [IMEM_ADDR_W-1:0] sm_pc_out0, sm_pc_out1;
+  logic                   sm_running0, sm_running1;
 
   // -------------------------------------------------------------------------
-  // IMEM (128 x 16, matching cw_pkg::IMEM_DEPTH and sim/iss.py)
+  // IMEM (256 x 16 IHP SG13CMOS5L SRAM macro, matching top-level RTL)
   // -------------------------------------------------------------------------
-  cw_imem #(
-    .DEPTH     (cw_pkg::IMEM_DEPTH),
-    .ADDR_W    (cw_pkg::IMEM_ADDR_W),
-    .DATA_W    (cw_pkg::INSTR_W),
-    .RESET_MEM (1'b1)
+  cw_imem_sram #(
+    .ADDR_W (IMEM_ADDR_W),
+    .DATA_W (INSTR_W)
   ) u_imem (
-    .clk        (clk),
-    .rst_n      (rst_n),
-    .host_wr    (imem_wr),
-    .host_addr  (imem_waddr),
-    .host_wdata (imem_wdata),
-    .host_rdata (unused_host_rdata),
-    .sm0_addr   (barrel_imem_addr),
-    .sm0_rdata  (barrel_imem_rdata),
-    .sm1_addr   (7'd0),
-    .sm1_rdata  (unused_sm1_rdata)
+    .clk         (clk),
+    .rst_n       (rst_n),
+    .host_req    (host_imem_busy),
+    .host_wr     (imem_wr),
+    .host_addr   (imem_waddr),
+    .host_wdata  (imem_wdata),
+    .host_gnt    (host_imem_gnt),
+    .host_rvalid (host_imem_rvalid),
+    .host_rdata  (unused_host_rdata),
+    .sm_req      (barrel_imem_ren),
+    .sm_addr     (barrel_imem_addr),
+    .sm_gnt      (sm_imem_gnt),
+    .sm_rvalid   (sm_imem_rvalid),
+    .sm_rdata    (barrel_imem_rdata)
   );
 
   // -------------------------------------------------------------------------
@@ -224,22 +248,29 @@ module tb_diff_fuzz (
   // -------------------------------------------------------------------------
   // Shared GF(2) CRC Engine (same glue as tt_um_wayne_protocol_emulator.sv)
   // -------------------------------------------------------------------------
-  wire sm_crc_bit_valid = sm_crc_wr0 | sm_crc_wr1;
-  wire sm_crc_bit       = sm_crc_wr0 ? sm_crc_wdata0[0] : sm_crc_wdata1[0];
-  wire sm_crc_rst_any   = sm_crc_rst0 | sm_crc_rst1;
+  wire       sm_crc_any_wr    = sm_crc_wr0 | sm_crc_wr1;
+  wire [7:0] sm_crc_wdata_mux = sm_crc_wr0 ? sm_crc_wdata0 : sm_crc_wdata1;
+  wire [2:0] sm_crc_cnt_mux   = sm_crc_wr0 ? sm_crc_cnt_m10 : sm_crc_cnt_m11;
+  wire       sm_crc_bit_valid = sm_crc_any_wr && (sm_crc_cnt_mux == 3'd0);
+  wire       sm_crc_bit       = sm_crc_wdata_mux[0];
+  wire       sm_crc_word_v    = sm_crc_any_wr && (sm_crc_cnt_mux != 3'd0);
+  wire       sm_crc_rst_any   = sm_crc_rst0 | sm_crc_rst1;
 
   cw_crc_lfsr u_crc (
-    .clk          (clk),
-    .rst_n        (rst_n),
-    .reg_wr       (1'b0),
-    .reg_addr     (3'd0),
-    .reg_wdata    (32'd0),
-    .reg_rdata    (crc_reg_rdata),
-    .sm_bit_valid (sm_crc_bit_valid),
-    .sm_bit       (sm_crc_bit),
-    .sm_rst       (sm_crc_rst_any),
-    .crc_result   (crc_result),
-    .crc_raw      (crc_raw)
+    .clk            (clk),
+    .rst_n          (rst_n),
+    .reg_wr         (crc_reg_wr),
+    .reg_addr       (crc_reg_addr),
+    .reg_wdata      (crc_reg_wdata),
+    .reg_rdata      (crc_reg_rdata),
+    .sm_bit_valid   (sm_crc_bit_valid),
+    .sm_bit         (sm_crc_bit),
+    .sm_word_valid  (sm_crc_word_v),
+    .sm_word_data   (sm_crc_wdata_mux),
+    .sm_word_cnt_m1 (sm_crc_cnt_mux),
+    .sm_rst         (sm_crc_rst_any),
+    .crc_result     (crc_result),
+    .crc_raw        (crc_raw)
   );
 
   // -------------------------------------------------------------------------
@@ -263,7 +294,10 @@ module tb_diff_fuzz (
   // -------------------------------------------------------------------------
   // Barrel-Threaded Execution Engine (wraps cw_sm_exec)
   // -------------------------------------------------------------------------
-  cw_sm_barrel u_sm_barrel (
+  cw_sm_barrel #(
+    .IMEM_ADDR_W (IMEM_ADDR_W),
+    .INSTR_W     (INSTR_W)
+  ) u_sm_barrel (
     .clk               (clk),
     .rst_n             (rst_n),
     .soft_rst          (soft_rst),
@@ -271,10 +305,12 @@ module tb_diff_fuzz (
     .step_pulse        (step_pulse),
     .wheel_cfg         (wheel_cfg),
     .auto_skip         (auto_skip),
+    .host_imem_busy    (host_imem_busy),
+    .imem_ren          (barrel_imem_ren),
     .imem_addr         (barrel_imem_addr),
     .imem_rdata        (barrel_imem_rdata),
     .cfg0_clkdiv       (cfg_clkdiv_q[0]),       .cfg1_clkdiv       (cfg_clkdiv_q[1]),
-    .cfg0_clkdiv_frac  (8'd0),                  .cfg1_clkdiv_frac  (8'd0),
+    .cfg0_clkdiv_frac  (cfg_clkdiv_frac_q[0]),  .cfg1_clkdiv_frac  (cfg_clkdiv_frac_q[1]),
     .cfg0_in_base      (cfg_in_base_q[0]),      .cfg1_in_base      (cfg_in_base_q[1]),
     .cfg0_out_base     (cfg_out_base_q[0]),     .cfg1_out_base     (cfg_out_base_q[1]),
     .cfg0_set_base     (cfg_set_base_q[0]),     .cfg1_set_base     (cfg_set_base_q[1]),
@@ -314,15 +350,18 @@ module tb_diff_fuzz (
     .fe_dpll_unlock0   (1'b0),                  .fe_dpll_unlock1   (1'b0),
     .fe_tx_valid0      (sm_fe_tx_valid0),       .fe_tx_valid1      (sm_fe_tx_valid1),
     .fe_tx_data0       (sm_fe_tx_data0),        .fe_tx_data1       (sm_fe_tx_data1),
+    .fe_tx_cnt_m10     (sm_fe_tx_cnt_m10),      .fe_tx_cnt_m11     (sm_fe_tx_cnt_m11),
     .fe_tx_bit_we0     (sm_fe_tx_bit_we0),      .fe_tx_bit_we1     (sm_fe_tx_bit_we1),
     .fe_tx_bit_val0    (sm_fe_tx_bit_val0),     .fe_tx_bit_val1    (sm_fe_tx_bit_val1),
     .fe_flush0         (sm_fe_flush0),          .fe_flush1         (sm_fe_flush1),
     .fe_eop0           (sm_fe_eop0),            .fe_eop1           (sm_fe_eop1),
     .fe_clr_err0       (sm_fe_clr_err0),        .fe_clr_err1       (sm_fe_clr_err1),
-    .crc_lo            (crc_result[15:0]),
+    .crc_lo            (crc_hi_sel_q ? crc_result[31:16] : crc_result[15:0]),
     .crc_wr0           (sm_crc_wr0),            .crc_wr1           (sm_crc_wr1),
     .crc_wdata0        (sm_crc_wdata0),         .crc_wdata1        (sm_crc_wdata1),
+    .crc_cnt_m10       (sm_crc_cnt_m10),        .crc_cnt_m11       (sm_crc_cnt_m11),
     .crc_rst0          (sm_crc_rst0),           .crc_rst1          (sm_crc_rst1),
+    .crc_sel_we        (sm_crc_sel_we),         .crc_sel_hi        (sm_crc_sel_hi),
     .jmp_base_we0      (sm_jmp_base_we0),       .jmp_base_we1      (sm_jmp_base_we1),
     .jmp_base_wd0      (sm_jmp_base_wd0),       .jmp_base_wd1      (sm_jmp_base_wd1),
     .pc_out0           (sm_pc_out0),            .pc_out1           (sm_pc_out1),
@@ -332,16 +371,18 @@ module tb_diff_fuzz (
   );
 
   // -------------------------------------------------------------------------
-  // Sequential CSRs, IRQ Matrix, and Pin Latches (mirror top-level RTL)
+  // Sequential CSRs, CRC selector, IRQ Matrix, and Pin Latches (mirror top-level RTL)
   // -------------------------------------------------------------------------
   integer pi;
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      glb_irq_q <= 8'h00;
-      out_bus_q <= 16'h0000;
-      uio_oe_q  <= 8'h00;
+      glb_irq_q    <= 8'h00;
+      out_bus_q    <= 16'h0000;
+      uio_oe_q     <= 8'h00;
+      crc_hi_sel_q <= 1'b0;
       for (pi = 0; pi < 2; pi = pi + 1) begin
         cfg_clkdiv_q[pi]       <= 16'd0;
+        cfg_clkdiv_frac_q[pi]  <= 8'd0;
         cfg_in_base_q[pi]      <= 4'd0;
         cfg_out_base_q[pi]     <= 4'd0;
         cfg_set_base_q[pi]     <= 4'd0;
@@ -351,9 +392,9 @@ module tb_diff_fuzz (
         cfg_sideset_cnt_q[pi]  <= 2'd0;
         cfg_jmp_pin_q[pi]      <= 4'd0;
         cfg_od_en_q[pi]        <= 1'b0;
-        cfg_wrap_top_q[pi]     <= 7'd31;
-        cfg_wrap_bot_q[pi]     <= 7'd0;
-        cfg_jmp_base_q[pi]     <= 7'd0;
+        cfg_wrap_top_q[pi]     <= 8'd31;
+        cfg_wrap_bot_q[pi]     <= 8'd0;
+        cfg_jmp_base_q[pi]     <= 8'd0;
         cfg_in_right_q[pi]     <= 1'b0;
         cfg_out_right_q[pi]    <= 1'b0;
         cfg_autopush_q[pi]     <= 1'b0;
@@ -364,6 +405,7 @@ module tb_diff_fuzz (
     end else begin
       if (cfg_load) begin
         cfg_clkdiv_q[0]       <= in_cfg0_clkdiv;       cfg_clkdiv_q[1]       <= in_cfg1_clkdiv;
+        cfg_clkdiv_frac_q[0]  <= in_cfg0_clkdiv_frac;  cfg_clkdiv_frac_q[1]  <= in_cfg1_clkdiv_frac;
         cfg_in_base_q[0]      <= in_cfg0_in_base;      cfg_in_base_q[1]      <= in_cfg1_in_base;
         cfg_out_base_q[0]     <= in_cfg0_out_base;     cfg_out_base_q[1]     <= in_cfg1_out_base;
         cfg_set_base_q[0]     <= in_cfg0_set_base;     cfg_set_base_q[1]     <= in_cfg1_set_base;
@@ -385,6 +427,13 @@ module tb_diff_fuzz (
       end else begin
         if (sm_jmp_base_we0) cfg_jmp_base_q[0][4:0] <= sm_jmp_base_wd0;
         if (sm_jmp_base_we1) cfg_jmp_base_q[1][4:0] <= sm_jmp_base_wd1;
+      end
+
+      // CRC upper/lower 16-bit window selector (matches tt_um_wayne_protocol_emulator.sv)
+      if (soft_rst || sm_crc_rst0 || sm_crc_rst1) begin
+        crc_hi_sel_q <= 1'b0;
+      end else if (sm_crc_sel_we) begin
+        crc_hi_sel_q <= sm_crc_sel_hi;
       end
 
       if (soft_rst) begin
@@ -450,7 +499,20 @@ module tb_diff_fuzz (
   assign dbg_rx1_rptr  = u_rx_fifo1.rd_ptr;
   assign dbg_rx1_cnt   = u_rx_fifo1.count;
 
+  assign dbg_crc_hi_sel = crc_hi_sel_q;
   assign dbg_crc_result = crc_result;
+  assign dbg_crc_raw    = crc_raw;
+
+  wire _unused = &{host_imem_gnt, host_imem_rvalid, sm_imem_gnt, sm_imem_rvalid,
+                   unused_host_rdata, crc_reg_rdata, sm_pc_out0, sm_pc_out1,
+                   sm_running0, sm_running1, sm_fe_tx_valid0, sm_fe_tx_valid1,
+                   sm_fe_tx_data0, sm_fe_tx_data1, sm_fe_tx_cnt_m10, sm_fe_tx_cnt_m11,
+                   sm_fe_tx_bit_we0, sm_fe_tx_bit_we1, sm_fe_tx_bit_val0, sm_fe_tx_bit_val1,
+                   sm_fe_flush0, sm_fe_flush1, sm_fe_eop0, sm_fe_eop1,
+                   sm_fe_clr_err0, sm_fe_clr_err1,
+                   tx_full0, tx_full1, tx_count0, tx_count1,
+                   rx_rdata0, rx_rdata1, rx_empty0, rx_empty1, rx_count0, rx_count1,
+                   1'b0};
 
 endmodule
 `default_nettype wire
