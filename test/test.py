@@ -1967,3 +1967,196 @@ async def test_v2_crc_byte_lsb_msb_and_subbyte(dut):
         f"PASS: P5 OUT CRC,8/3 — CRC-32={hex(got_crc32)}, CRC-16/CCITT={hex(got_ccitt)}, "
         f"USB CRC-5={hex(got_crc5)}!"
     )
+
+
+@cocotb.test()
+async def test_v2_edge_capture_fifo(dut):
+    """v2 (P7): Hardware 8x8b edge-timestamp capture FIFO (CSRs 0x0A..0x0D)."""
+    host = await reset_and_init(dut)
+
+    CSR_EC_CTRL = 0x0A
+    CSR_EC_PIN  = 0x0B
+    CSR_EC_DATA = 0x0C
+    CSR_EC_STAT = 0x0D
+
+    def decode(entry: int) -> tuple[int, int]:
+        return ((entry >> 7) & 1, entry & 0x7F)
+
+    # ------------------------------------------------------------------
+    # 1. Reset defaults & CSR readback (0x0A, 0x0B, 0x0C, 0x0D)
+    # ------------------------------------------------------------------
+    assert await host.read_csr(CSR_EC_CTRL) == 0x00, "EDGE_CAP_CTRL reset != 0"
+    assert await host.read_csr(CSR_EC_PIN) == 0x00, "EDGE_CAP_PIN reset != 0"
+    assert await host.read_csr(CSR_EC_STAT) == 0x80, "EDGE_CAP_STAT reset != empty(0x80)"
+    assert await host.read_csr(CSR_EC_DATA) == 0x00, "EDGE_CAP_DATA empty read != 0x00"
+    assert await host.read_csr(CSR_EC_STAT) == 0x80, "Empty read must not underflow"
+
+    # Select raw pin 3 (uio_in[3])
+    await host.write_csr(CSR_EC_PIN, 0x03)
+    assert await host.read_csr(CSR_EC_PIN) == 0x03, "EDGE_CAP_PIN readback mismatch"
+    await host.write_csr(CSR_EC_CTRL, 0x20)  # clear pulse, disabled
+    assert await host.read_csr(CSR_EC_CTRL) == 0x00, "CTRL[5] clear must self-clear"
+    assert await host.read_csr(CSR_EC_STAT) == 0x80
+
+    # ------------------------------------------------------------------
+    # 2. Pin-mode both-edge capture + >127-cycle rollover heartbeat
+    # ------------------------------------------------------------------
+    dut.uio_in.value = 0x00
+    await ClockCycles(dut.clk, 2)
+    await host.write_csr(CSR_EC_CTRL, 0x21)  # clr | en=1 | src=0 | mode=00 (both)
+    # Pulse sequence on pin 3: rise -> 10 high -> fall -> 25 low -> rise -> 200 high -> fall
+    dut.uio_in.value = 1 << 3
+    await ClockCycles(dut.clk, 10)
+    dut.uio_in.value = 0
+    await ClockCycles(dut.clk, 25)
+    dut.uio_in.value = 1 << 3
+    await ClockCycles(dut.clk, 200)
+    dut.uio_in.value = 0
+    await ClockCycles(dut.clk, 10)
+    await host.write_csr(CSR_EC_CTRL, 0x00)  # disable (preserves captured entries)
+
+    stat_before = await host.read_csr(CSR_EC_STAT)
+    cnt_before = stat_before & 0x0F
+    assert (stat_before & 0x80) == 0, "Expected non-empty FIFO after pin pulses"
+    assert (stat_before & 0x40) == 0, f"Unexpected overflow: stat={hex(stat_before)}"
+    assert cnt_before >= 5, f"Expected >=5 entries (4 edges + 1 heartbeat), got {cnt_before}"
+
+    # Verify disabling stops capturing (wait >127 cycles; count must stay identical)
+    await ClockCycles(dut.clk, 150)
+    assert (await host.read_csr(CSR_EC_STAT)) == stat_before, (
+        "Disabled EDGE_CAP must stop capturing and preserve existing entries"
+    )
+
+    # Verify each read of CSR 0x0C pops EXACTLY 1 entry
+    entries = []
+    for i in range(cnt_before):
+        val = await host.read_csr(CSR_EC_DATA)
+        entries.append(decode(val))
+        stat_after = await host.read_csr(CSR_EC_STAT)
+        exp_cnt = cnt_before - (i + 1)
+        assert (stat_after & 0x0F) == exp_cnt, (
+            f"Single read of 0x0C must pop exactly 1 entry: i={i}, got count={stat_after & 0x0F}, exp={exp_cnt}"
+        )
+    assert (await host.read_csr(CSR_EC_STAT)) == 0x80, "FIFO should be empty after draining"
+
+    assert entries[0][0] == 1, f"Entry 0 should be rising edge (lvl=1), got {entries}"
+    assert entries[1] == (0, 10), f"Entry 1 expected (lvl=0, delta=10), got {entries}"
+    assert entries[2] == (1, 25), f"Entry 2 expected (lvl=1, delta=25), got {entries}"
+    assert entries[3] == (1, 0x7F), f"Entry 3 expected rollover heartbeat (1, 127), got {entries}"
+    assert entries[4] == (0, 73), f"Entry 4 expected (lvl=0, delta=73; 127+73=200), got {entries}"
+
+    # ------------------------------------------------------------------
+    # 3. Rising-only (mode=01), falling-only (mode=10), disabled (mode=11)
+    # ------------------------------------------------------------------
+    # Rising-only: 3 pulses of (12 high, 20 low) -> 32-cycle rising-to-rising period
+    dut.uio_in.value = 0x00
+    await ClockCycles(dut.clk, 2)
+    await host.write_csr(CSR_EC_CTRL, 0x29)  # clr | mode=01 (rise) | en=1
+    for _ in range(3):
+        dut.uio_in.value = 1 << 3
+        await ClockCycles(dut.clk, 12)
+        dut.uio_in.value = 0
+        await ClockCycles(dut.clk, 20)
+    await host.write_csr(CSR_EC_CTRL, 0x08)  # disable, keep mode=01
+    cnt_r = (await host.read_csr(CSR_EC_STAT)) & 0x0F
+    rise_entries = [decode(await host.read_csr(CSR_EC_DATA)) for _ in range(cnt_r)]
+    rise_edges = [(lvl, d) for (lvl, d) in rise_entries if d != 0x7F]
+    assert len(rise_edges) == 3, f"Rising-only expected 3 edges, got {rise_entries}"
+    assert all(lvl == 1 for lvl, _ in rise_edges), f"Rising-only captured non-1 level: {rise_edges}"
+    assert rise_edges[1][1] == 32 and rise_edges[2][1] == 32, (
+        f"Rising-only expected 32-cyc periods, got {rise_edges}"
+    )
+
+    # Falling-only: 3 pulses of (12 high, 20 low) -> 32-cycle falling-to-falling period
+    dut.uio_in.value = 0x00
+    await ClockCycles(dut.clk, 2)
+    await host.write_csr(CSR_EC_CTRL, 0x31)  # clr | mode=10 (fall) | en=1
+    for _ in range(3):
+        dut.uio_in.value = 1 << 3
+        await ClockCycles(dut.clk, 12)
+        dut.uio_in.value = 0
+        await ClockCycles(dut.clk, 20)
+    await host.write_csr(CSR_EC_CTRL, 0x10)  # disable, keep mode=10
+    cnt_f = (await host.read_csr(CSR_EC_STAT)) & 0x0F
+    fall_entries = [decode(await host.read_csr(CSR_EC_DATA)) for _ in range(cnt_f)]
+    fall_edges = [(lvl, d) for (lvl, d) in fall_entries if d != 0x7F]
+    assert len(fall_edges) == 3, f"Falling-only expected 3 edges, got {fall_entries}"
+    assert all(lvl == 0 for lvl, _ in fall_edges), f"Falling-only captured non-0 level: {fall_edges}"
+    assert fall_edges[1][1] == 32 and fall_edges[2][1] == 32, (
+        f"Falling-only expected 32-cyc periods, got {fall_edges}"
+    )
+
+    # Mode=11 (disabled/reserved): must capture neither edges nor heartbeats
+    await host.write_csr(CSR_EC_CTRL, 0x39)  # clr | mode=11 | en=1
+    for _ in range(4):
+        dut.uio_in.value = 1 << 3
+        await ClockCycles(dut.clk, 5)
+        dut.uio_in.value = 0
+        await ClockCycles(dut.clk, 5)
+    await ClockCycles(dut.clk, 140)
+    assert await host.read_csr(CSR_EC_STAT) == 0x80, "mode=11 must not capture anything"
+
+    # ------------------------------------------------------------------
+    # 4. Overflow sticky flag, W1C clear via CTRL[6], and clear via CTRL[5]
+    # ------------------------------------------------------------------
+    dut.uio_in.value = 0x00
+    await ClockCycles(dut.clk, 2)
+    await host.write_csr(CSR_EC_CTRL, 0x21)  # clr | en=1 | mode=00
+    for k in range(12):
+        dut.uio_in.value = (1 << 3) if (k % 2 == 0) else 0
+        await ClockCycles(dut.clk, 4)
+    await host.write_csr(CSR_EC_CTRL, 0x00)  # disable
+
+    stat_ovf = await host.read_csr(CSR_EC_STAT)
+    assert stat_ovf == 0x48, f"Expected full+ovf (0x48), got {hex(stat_ovf)}"
+    assert (await host.read_csr(CSR_EC_CTRL)) & 0x40, "CTRL[6] must reflect sticky ovf"
+
+    # W1C ovf via CTRL[6] without clearing FIFO contents
+    await host.write_csr(CSR_EC_CTRL, 0x40)
+    assert await host.read_csr(CSR_EC_STAT) == 0x08, "W1C must clear ovf while keeping 8 entries"
+    assert ((await host.read_csr(CSR_EC_CTRL)) & 0x40) == 0, "CTRL[6] must read 0 after W1C"
+
+    # Pop 1 entry, then verify CTRL[5] clears FIFO completely
+    _ = await host.read_csr(CSR_EC_DATA)
+    assert await host.read_csr(CSR_EC_STAT) == 0x07
+    await host.write_csr(CSR_EC_CTRL, 0x20)
+    assert await host.read_csr(CSR_EC_STAT) == 0x80, "CTRL[5] must clear FIFO"
+
+    # Trigger overflow again and verify CTRL[5] also clears ovf_q
+    await host.write_csr(CSR_EC_CTRL, 0x21)
+    for k in range(12):
+        dut.uio_in.value = (1 << 3) if (k % 2 == 0) else 0
+        await ClockCycles(dut.clk, 4)
+    await host.write_csr(CSR_EC_CTRL, 0x00)
+    assert (await host.read_csr(CSR_EC_STAT)) == 0x48
+    await host.write_csr(CSR_EC_CTRL, 0x20)
+    assert (await host.read_csr(CSR_EC_STAT)) == 0x80, "CTRL[5] must clear ovf_q too"
+
+    # ------------------------------------------------------------------
+    # 5. FE-mode (src=1, sm_sel=0): capture fe_edge_det[0] from SM0 FE0
+    # ------------------------------------------------------------------
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "codec_mode": 0, "diff_en": 0,
+        "fe_tx_en": 0, "fe_rx_en": 1, "fe_in_pin": 2,  # uio_in[2]
+        "fe_period_q8_4": 0x00A0,
+    })
+    dut.uio_in.value = 0x00
+    await ClockCycles(dut.clk, 4)  # prime cw_front_end.rx_primed
+    await host.write_csr(CSR_EC_CTRL, 0x23)  # clr | src=1 | sm=0 | mode=00 | en=1
+    dut.uio_in.value = 1 << 2
+    await ClockCycles(dut.clk, 15)
+    dut.uio_in.value = 0x00
+    await ClockCycles(dut.clk, 10)
+    await host.write_csr(CSR_EC_CTRL, 0x02)  # disable, keep src=1
+    assert await host.read_csr(CSR_EC_CTRL) == 0x02, "EDGE_CAP_CTRL src=1 readback mismatch"
+
+    cnt_fe = (await host.read_csr(CSR_EC_STAT)) & 0x0F
+    fe_entries = [decode(await host.read_csr(CSR_EC_DATA)) for _ in range(cnt_fe)]
+    assert len(fe_entries) >= 2, f"FE-mode expected >=2 entries, got {fe_entries}"
+    assert fe_entries[0][0] == 1, f"FE-mode entry 0 expected lvl=1, got {fe_entries}"
+    assert fe_entries[1] == (0, 15), f"FE-mode entry 1 expected (lvl=0, delta=15), got {fe_entries}"
+
+    dut._log.info(
+        f"PASS: P7 edge-capture FIFO — both/heartbeat={entries[:5]}, "
+        f"rise={rise_edges}, fall={fall_edges}, ovf/W1C/clr OK, FE0={fe_entries[:2]}!"
+    )

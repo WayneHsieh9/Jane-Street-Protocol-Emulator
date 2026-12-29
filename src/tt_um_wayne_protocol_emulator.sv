@@ -90,6 +90,20 @@ module tt_um_wayne_protocol_emulator (
   logic                   host_imem_req, host_imem_gnt, host_imem_rvalid;
   logic                   sm_imem_gnt, sm_imem_rvalid;
   logic [7:0]             glb_slot_wheel_q; // [3:0] wheel_cfg, [7] auto_skip
+  logic [4:0]             edge_cap_ctrl_q;  // [0] en, [1] src_fe, [2] sm_sel, [4:3] mode
+  logic [3:0]             edge_cap_pin_q;   // [3:0] pin index 0..15
+  logic                   edge_cap_clr;
+  logic                   edge_cap_ovf_w1c;
+  logic                   edge_cap_pop;
+  logic [7:0]             edge_cap_rdata;
+  logic [3:0]             edge_cap_count;
+  logic                   edge_cap_empty;
+  logic                   edge_cap_ovf;
+  logic [1:0]             fe_rx_dp_bus;
+
+  assign edge_cap_clr     = host_csr_wr && (host_csr_addr == 8'h0A) && host_csr_wdata[5];
+  assign edge_cap_ovf_w1c = host_csr_wr && (host_csr_addr == 8'h0A) && host_csr_wdata[6];
+  assign edge_cap_pop     = host_csr_rd && (host_csr_addr == 8'h0C);
 
   assign host_imem_req = host_imem_wr | host_imem_rd_req;
 
@@ -269,6 +283,8 @@ module tt_um_wayne_protocol_emulator (
       glb_irq_q        <= 8'h00;
       glb_loop_map_q   <= 8'h00;
       glb_slot_wheel_q <= 8'h8A; // auto_skip=1, wheel=[SM0, SM1, SM0, SM1]
+      edge_cap_ctrl_q  <= 5'h00;
+      edge_cap_pin_q   <= 4'h0;
       crc_hi_sel_q     <= 1'b0;
       for (si = 0; si < NUM_SM; si = si + 1) begin
         cfg_clkdiv_q[si]       <= 16'd0;
@@ -337,6 +353,8 @@ module tt_um_wayne_protocol_emulator (
                                      | sm_irq_set[0] | sm_irq_set[1];
           8'h04: glb_loop_map_q   <= host_csr_wdata;
           8'h09: glb_slot_wheel_q <= host_csr_wdata;
+          8'h0A: edge_cap_ctrl_q  <= host_csr_wdata[4:0];
+          8'h0B: edge_cap_pin_q   <= host_csr_wdata[3:0];
           8'h30: cfg_clkdiv_frac_q[0] <= host_csr_wdata;
           8'h50: cfg_clkdiv_frac_q[1] <= host_csr_wdata;
           default: begin
@@ -428,6 +446,10 @@ module tt_um_wayne_protocol_emulator (
       8'h07: host_csr_rdata = {1'b0, rx_count[0], 1'b0, tx_count[0]};
       8'h08: host_csr_rdata = {1'b0, rx_count[1], 1'b0, tx_count[1]};
       8'h09: host_csr_rdata = glb_slot_wheel_q;
+      8'h0A: host_csr_rdata = {1'b0, edge_cap_ovf, 1'b0, edge_cap_ctrl_q};
+      8'h0B: host_csr_rdata = {4'h0, edge_cap_pin_q};
+      8'h0C: host_csr_rdata = edge_cap_rdata;
+      8'h0D: host_csr_rdata = {edge_cap_empty, edge_cap_ovf, 2'b00, edge_cap_count};
       8'h30: host_csr_rdata = cfg_clkdiv_frac_q[0];
       8'h50: host_csr_rdata = cfg_clkdiv_frac_q[1];
       default: begin
@@ -649,6 +671,7 @@ module tt_um_wayne_protocol_emulator (
 
       wire [3:0] fe_in_p0 = cfg_fe_in_pin_q[g];
       wire [3:0] fe_in_p1 = cfg_fe_in_pin_q[g] + 4'd1;
+      assign fe_rx_dp_bus[g] = in_bus_sm[g][fe_in_p0];
       wire       fe_tx_v_in   = sm_fe_tx_valid[g] | sm_fe_tx_bit_we[g];
       wire       fe_tx_b_in   = sm_fe_tx_bit_we[g] ? sm_fe_tx_bit_v[g] : sm_fe_tx_data[g][0];
       wire [6:0] fe_tx_hi_in  = sm_fe_tx_bit_we[g] ? 7'd0 : sm_fe_tx_data[g][7:1];
@@ -788,6 +811,29 @@ module tt_um_wayne_protocol_emulator (
   );
 
   // =========================================================================
+  // Hardware Edge-Timestamp Capture FIFO (Arch v2 P7, CSRs 0x0A..0x0D)
+  // =========================================================================
+  cw_edge_cap u_edge_cap (
+    .clk         (clk),
+    .rst_n       (rst_n),
+    .en          (edge_cap_ctrl_q[0]),
+    .src_fe      (edge_cap_ctrl_q[1]),
+    .sm_sel      (edge_cap_ctrl_q[2]),
+    .mode        (edge_cap_ctrl_q[4:3]),
+    .clr         (edge_cap_clr),
+    .ovf_w1c     (edge_cap_ovf_w1c),
+    .pin_sel     (edge_cap_pin_q),
+    .in_bus_raw  (in_bus_raw),
+    .fe_edge_det ({fe_edge_det[1], fe_edge_det[0]}),
+    .fe_rx_dp    (fe_rx_dp_bus),
+    .pop         (edge_cap_pop),
+    .rd_data     (edge_cap_rdata),
+    .count       (edge_cap_count),
+    .empty       (edge_cap_empty),
+    .ovf         (edge_cap_ovf)
+  );
+
+  // =========================================================================
   // Top-level Tiny Tapeout Pin Assignments
   // =========================================================================
   assign uio_out = out_bus_drv[7:0];
@@ -796,7 +842,7 @@ module tt_um_wayne_protocol_emulator (
   assign uo_out[7:1] = out_bus_drv[15:9];
 
   // Unused inputs / signals tie-off to prevent lint warnings
-  wire _unused = &{ena, ui_in[3], host_csr_rd, host_ctrl_flags[7:5],
+  wire _unused = &{ena, ui_in[3], host_ctrl_flags[7:5],
                    host_imem_gnt, host_imem_rvalid, sm_imem_gnt, sm_imem_rvalid,
                    glb_slot_wheel_q[6:4], barrel_active_sm,
                    sm_stalled[0], sm_stalled[1],
