@@ -51,6 +51,8 @@ CSR_FIFO_LVL_1 = 0x08
 # Per-SM CSR bases & offsets
 CSR_SM0_BASE = 0x20
 CSR_SM1_BASE = 0x40
+CSR_SM0_CLKDIV_FRAC = 0x30
+CSR_SM1_CLKDIV_FRAC = 0x50
 OFF_CLKDIV_LO = 0x00
 OFF_CLKDIV_HI = 0x01
 OFF_PIN_BASE = 0x02
@@ -144,6 +146,9 @@ class CrcEngine:
     lfsr_mode: bool = False
     fault_mask: int = 0
     state: int = 0
+    sm_word_pend: bool = False
+    sm_word_data: int = 0
+    sm_word_cnt_m1: int = 0
 
     @property
     def _mask(self) -> int:
@@ -176,6 +181,46 @@ class CrcEngine:
 
     def reset(self) -> None:
         self.state = self.init & self._mask
+        self.sm_word_pend = False
+        self.sm_word_data = 0
+        self.sm_word_cnt_m1 = 0
+
+    def step_sm_cycle(
+        self,
+        *,
+        sm_rst: bool = False,
+        sm_bit_valid: bool = False,
+        sm_bit: int = 0,
+        sm_word_valid: bool = False,
+        sm_word_data: int = 0,
+        sm_word_cnt_m1: int = 0,
+    ) -> None:
+        """Advance SM CRC feed pipeline 1 clock cycle (matches cw_crc_lfsr.sv)."""
+        if sm_rst:
+            self.reset()
+        elif self.sm_word_pend:
+            for k in range(self.sm_word_cnt_m1 + 1):
+                self.feed_bit((self.sm_word_data >> k) & 1)
+            if sm_word_valid:
+                self.sm_word_pend = True
+                self.sm_word_data = sm_word_data & 0xFF
+                self.sm_word_cnt_m1 = sm_word_cnt_m1 & 0x7
+            elif sm_bit_valid:
+                self.sm_word_pend = True
+                self.sm_word_data = sm_bit & 1
+                self.sm_word_cnt_m1 = 0
+            else:
+                self.sm_word_pend = False
+        elif sm_bit_valid:
+            self.feed_bit(sm_bit & 1)
+            if sm_word_valid:
+                self.sm_word_pend = True
+                self.sm_word_data = sm_word_data & 0xFF
+                self.sm_word_cnt_m1 = sm_word_cnt_m1 & 0x7
+        elif sm_word_valid:
+            self.sm_word_pend = True
+            self.sm_word_data = sm_word_data & 0xFF
+            self.sm_word_cnt_m1 = sm_word_cnt_m1 & 0x7
 
     def feed_bit(self, bit: int) -> None:
         w = max(1, min(32, self.width))
@@ -230,7 +275,8 @@ class CrcEngine:
         elif reg == CRC_REG_XOROUT:
             self.xorout = val
         elif reg == CRC_REG_CFG:
-            self.width = max(1, min(32, val & 0x3F))
+            raw_w = val & 0x3F
+            self.width = 32 if (raw_w == 0 or raw_w > 32) else raw_w
             self.ref_in = bool((val >> 6) & 1)
             self.ref_out = bool((val >> 7) & 1)
             self.lfsr_mode = bool((val >> 8) & 1)
@@ -425,6 +471,7 @@ def manch_decode(half_bits: Sequence[int], inv: bool = False) -> List[int]:
 @dataclass
 class SmConfig:
     clkdiv: int = 0
+    clkdiv_frac: int = 0
     in_base: int = 0
     out_base: int = 0
     set_base: int = 0
@@ -451,6 +498,7 @@ class SmConfig:
     dpll_en: bool = False
     stuff_n: int = 0
     stuff_pol: int = 1
+    stuff_both_pol: bool = False
     dpll_gain: int = 2
     fe_period_q8_4: int = 0x0040  # default 4 cycles/bit
     fe_out_pin: int = 0
@@ -518,6 +566,7 @@ class FrontEndSlice:
         self.edge_det: bool = False
         self.stuff_err: bool = False
         self.dpll_lock: bool = False
+        self.dpll_unlock: bool = False
         self.rx_eop: bool = False
         self._prev_se0: bool = False
 
@@ -537,6 +586,7 @@ class FrontEndSlice:
 
     def clear_errors(self) -> None:
         self.stuff_err = False
+        self.dpll_unlock = False
         self.stuffer.stuff_err = False
         self.rx_eop = False
 
@@ -555,6 +605,7 @@ class FrontEndSlice:
     def _sync_stuffer_cfg(self, cfg: SmConfig) -> None:
         self.stuffer.n = cfg.stuff_n
         self.stuffer.pol = cfg.stuff_pol & 1
+        self.stuffer.both_pol = bool(cfg.stuff_both_pol)
 
     def _encode_one_data_bit(self, bit: int, cfg: SmConfig) -> None:
         self._sync_stuffer_cfg(cfg)
@@ -732,6 +783,7 @@ class ChronoWireISS:
         self.rx_fifo: List[Fifo] = [Fifo(), Fifo()]
         self.fe: List[FrontEndSlice] = [FrontEndSlice(), FrontEndSlice()]
         self.crc = CrcEngine()
+        self.crc_hi_sel: bool = False
         # Global CSRs
         self.sm_en: List[bool] = [False, False]
         self.loop_0_to_1: bool = False
@@ -762,10 +814,17 @@ class ChronoWireISS:
         self.slot_q: int = 0
         self.pend_step_q: List[bool] = [False, False]
         self.clkdiv_zero_q: List[bool] = [True, True]
+        self.frac_acc_q: List[int] = [0, 0]
         self.exec_valid_q: bool = False
         self.exec_is_step_q: bool = False
         self.act_sm_q: int = 0
         self.ir_q: int = 0
+        self._crc_sm_rst: bool = False
+        self._crc_sm_bit_v: bool = False
+        self._crc_sm_bit: int = 0
+        self._crc_sm_word_v: bool = False
+        self._crc_sm_word_data: int = 0
+        self._crc_sm_word_cnt_m1: int = 0
 
     # ------------------------------------------------------------------
     # Reset / Program loading / FIFO host interface
@@ -781,12 +840,14 @@ class ChronoWireISS:
             self.rx_fifo[i].clear()
             self.fe[i].reset()
         self.crc = CrcEngine()
+        self.crc_hi_sel = False
         self.sm_en = [False, False]
         self.loop_0_to_1 = False
         self.loop_1_to_0 = False
         self.uo0_as_proto = False
         self.loop_map = [0, 0]
         self.glb_irq = 0
+        self.crc_hi_sel = False
         self.out_bus = [0, 0]
         self.oe_bus = [0, 0]
         self.uio_out = 0
@@ -804,6 +865,7 @@ class ChronoWireISS:
             self.rx_fifo[i].clear()
             self.fe[i].reset()
         self.glb_irq = 0
+        self.crc_hi_sel = False
         self.out_bus = [0, 0]
         self.oe_bus = [0, 0]
         self._init_pipeline_state()
@@ -873,6 +935,10 @@ class ChronoWireISS:
         elif addr == CSR_GLB_LOOP_MAP:
             self.loop_map[0] = val & 0x0F
             self.loop_map[1] = (val >> 4) & 0x0F
+        elif addr == CSR_SM0_CLKDIV_FRAC:
+            self.cfg[0].clkdiv_frac = val & 0xFF
+        elif addr == CSR_SM1_CLKDIV_FRAC:
+            self.cfg[1].clkdiv_frac = val & 0xFF
         elif CSR_SM0_BASE <= addr < CSR_SM0_BASE + 0x10:
             self._write_sm_csr(0, addr - CSR_SM0_BASE, val)
         elif CSR_SM1_BASE <= addr < CSR_SM1_BASE + 0x10:
@@ -923,6 +989,7 @@ class ChronoWireISS:
             c.stuff_n = val & 0x07
             c.stuff_pol = (val >> 3) & 1
             c.dpll_gain = (val >> 4) & 0x07
+            c.stuff_both_pol = bool((val >> 7) & 1)
         elif off == OFF_FE_PERIOD_LO:
             c.fe_period_q8_4 = (c.fe_period_q8_4 & 0xFF00) | val
         elif off == OFF_FE_PERIOD_HI:
@@ -979,6 +1046,10 @@ class ChronoWireISS:
             return ((self.rx_fifo[0].count & 0xF) << 4) | (self.tx_fifo[0].count & 0xF)
         if addr == CSR_FIFO_LVL_1:
             return ((self.rx_fifo[1].count & 0xF) << 4) | (self.tx_fifo[1].count & 0xF)
+        if addr == CSR_SM0_CLKDIV_FRAC:
+            return self.cfg[0].clkdiv_frac & 0xFF
+        if addr == CSR_SM1_CLKDIV_FRAC:
+            return self.cfg[1].clkdiv_frac & 0xFF
         if CSR_SM0_BASE <= addr < CSR_SM0_BASE + 0x10:
             return self._read_sm_csr(0, addr - CSR_SM0_BASE)
         if CSR_SM1_BASE <= addr < CSR_SM1_BASE + 0x10:
@@ -1024,7 +1095,12 @@ class ChronoWireISS:
                 | ((1 if c.dpll_en else 0) << 7)
             )
         if off == OFF_FE_CFG1:
-            return (c.stuff_n & 0x7) | ((c.stuff_pol & 1) << 3) | ((c.dpll_gain & 0x7) << 4)
+            return (
+                (c.stuff_n & 0x7)
+                | ((c.stuff_pol & 1) << 3)
+                | ((c.dpll_gain & 0x7) << 4)
+                | ((1 if c.stuff_both_pol else 0) << 7)
+            )
         if off == OFF_FE_PERIOD_LO:
             return c.fe_period_q8_4 & 0xFF
         if off == OFF_FE_PERIOD_HI:
@@ -1142,6 +1218,12 @@ class ChronoWireISS:
             return 1 if self.fe[sm].stuff_err else 0
         if sel == 6:
             return 1 if self.fe[sm].dpll_lock else 0
+        if sel == 7:
+            return 1 if self.fe[sm].rx_bit_data else 0
+        if sel == 8:
+            return 1 if self.fe[sm].dpll_unlock else 0
+        if sel == 9:
+            return 1 if self.fe[sm].rx_bit_valid else 0
         return 0
 
     # ------------------------------------------------------------------
@@ -1192,11 +1274,17 @@ class ChronoWireISS:
                 fetch_sm = other
                 fetch_valid = True
         fetch_is_step = (not en[fetch_sm]) and rdy_step[fetch_sm]
-        fetched_ir = self.imem[self.ctx[fetch_sm].pc & 0x7F] if fetch_valid else 0
+        fetched_ir = self.imem[self.ctx[fetch_sm].pc & 0xFF] if fetch_valid else 0
 
         # Stage 2: Execute registered instruction (squash if halted run instr)
         exec_valid = self.exec_valid_q and (self.exec_is_step_q or en[self.act_sm_q])
         act_sm = self.act_sm_q
+        self._crc_sm_rst = False
+        self._crc_sm_bit_v = False
+        self._crc_sm_bit = 0
+        self._crc_sm_word_v = False
+        self._crc_sm_word_data = 0
+        self._crc_sm_word_cnt_m1 = 0
         fe_tuples: List[Tuple[int, int, int, int]] = [(0, 0, 0, 0), (0, 0, 0, 0)]
         for s in (0, 1):
             self.ctx[s].stalled = False
@@ -1211,7 +1299,17 @@ class ChronoWireISS:
             else:
                 self._exec_instr(act_sm, self.ir_q, in_buses[act_sm])
 
-        # Sequential pipeline / wheel / pending-step / clkdiv updates
+        # Advance shared CRC engine SM pipeline (matches cw_crc_lfsr.sv)
+        self.crc.step_sm_cycle(
+            sm_rst=self._crc_sm_rst,
+            sm_bit_valid=self._crc_sm_bit_v,
+            sm_bit=self._crc_sm_bit,
+            sm_word_valid=self._crc_sm_word_v,
+            sm_word_data=self._crc_sm_word_data,
+            sm_word_cnt_m1=self._crc_sm_word_cnt_m1,
+        )
+
+        # Sequential pipeline / wheel / pending-step / Q16.8 clkdiv updates
         self.exec_valid_q = fetch_valid
         if fetch_valid:
             self.exec_is_step_q = fetch_is_step
@@ -1227,8 +1325,12 @@ class ChronoWireISS:
             elif fsel:
                 self.pend_step_q[s] = False
             if fsel:
-                self.ctx[s].clkdiv_cnt = self.cfg[s].clkdiv & 0xFFFF
-                self.clkdiv_zero_q[s] = (self.ctx[s].clkdiv_cnt == 0)
+                base_div = self.cfg[s].clkdiv & 0xFFFF
+                frac_sum = (self.frac_acc_q[s] & 0xFF) + (self.cfg[s].clkdiv_frac & 0xFF)
+                reload = (base_div + 1) if (frac_sum >= 256 and base_div != 0xFFFF) else base_div
+                self.ctx[s].clkdiv_cnt = reload
+                self.clkdiv_zero_q[s] = (reload == 0)
+                self.frac_acc_q[s] = frac_sum & 0xFF
             elif en[s] and not self.clkdiv_zero_q[s]:
                 self.ctx[s].clkdiv_cnt = (self.ctx[s].clkdiv_cnt - 1) & 0xFFFF
                 self.clkdiv_zero_q[s] = (self.ctx[s].clkdiv_cnt == 0)
@@ -1349,8 +1451,9 @@ class ChronoWireISS:
                         val = self.fe[sm].pop_rx_byte() & mask
                 elif src == 6:  # TIMESTAMP
                     val = ctx.ts_latch & mask
-                elif src == 7:  # CRC_LO
-                    val = self.crc.result & mask
+                elif src == 7:  # CRC_LO / CRC_HI (selected by CTRL CRC_SEL_LO/HI)
+                    crc_win = ((self.crc.result >> 16) if self.crc_hi_sel else self.crc.result) & 0xFFFF
+                    val = crc_win & mask
 
                 if c.in_right:
                     new_isr = (((val & mask) << (16 - cnt)) | (ctx.isr >> cnt)) & 0xFFFF
@@ -1417,10 +1520,26 @@ class ChronoWireISS:
                 elif dst == 5:  # PC
                     next_pc = (c.jmp_base + (val & 0x1F)) & 0xFF
                     jumped = True
-                elif dst == 6:  # FE_TX
-                    self.fe[sm].enqueue_tx_bits(val, cnt)
-                elif dst == 7:  # CRC
-                    self.crc.feed_data(val, cnt)
+                elif dst == 6:  # FE_TX (clamped to 1..8 bits, ordered by out_right)
+                    eff_cnt = 8 if cnt >= 8 else cnt
+                    slice_v = val & ((1 << eff_cnt) - 1)
+                    word_lsb = slice_v if c.out_right else bitrev(slice_v, eff_cnt)
+                    self.fe[sm].enqueue_tx_bits(word_lsb, eff_cnt)
+                elif dst == 7:  # CRC (clamped to 1..8 bits, ordered by out_right)
+                    eff_cnt = 8 if cnt >= 8 else cnt
+                    slice_v = val & ((1 << eff_cnt) - 1)
+                    word_lsb = slice_v if c.out_right else bitrev(slice_v, eff_cnt)
+                    if self.pipeline_2stage:
+                        if eff_cnt == 1:
+                            self._crc_sm_bit_v = True
+                            self._crc_sm_bit = word_lsb & 1
+                        else:
+                            self._crc_sm_word_v = True
+                            self._crc_sm_word_data = word_lsb & 0xFF
+                            self._crc_sm_word_cnt_m1 = eff_cnt - 1
+                    else:
+                        for i in range(eff_cnt):
+                            self.crc.feed_bit((word_lsb >> i) & 1)
 
                 # Eager post-shift autopull (skipped if pre-shift autopull already ran this cycle)
                 if not did_pre_autopull and c.autopull and ctx.osr_cnt == 0 and not self.tx_fifo[sm].empty:
@@ -1478,8 +1597,8 @@ class ChronoWireISS:
                 val = ctx.osr & 0xFFFF
             elif src == 5:  # STATUS
                 val = 0xFFFF if self._status_bit(sm) else 0
-            elif src == 6:  # CRC_LO
-                val = self.crc.result & 0xFFFF
+            elif src == 6:  # CRC_LO / CRC_HI (selected by CTRL CRC_SEL_LO/HI)
+                val = ((self.crc.result >> 16) if self.crc_hi_sel else self.crc.result) & 0xFFFF
             elif src == 7:  # TS_LO
                 val = ctx.ts_latch & 0xFFFF
             else:
@@ -1518,13 +1637,21 @@ class ChronoWireISS:
                 elif cmd == 1:  # FE_EOP
                     self.fe[sm].trigger_eop()
                 elif cmd == 2:  # CRC_RST
-                    self.crc.reset()
+                    self.crc_hi_sel = False
+                    if self.pipeline_2stage:
+                        self._crc_sm_rst = True
+                    else:
+                        self.crc.reset()
                 elif cmd == 3:  # TS_RST
                     ctx.ts_cnt = 0
                 elif cmd == 4:  # TS_SNAP
                     ctx.ts_latch = ctx.ts_cnt
                 elif cmd == 5:  # CLR_ERR
                     self.fe[sm].clear_errors()
+                elif cmd == 6:  # CRC_SEL_LO
+                    self.crc_hi_sel = False
+                elif cmd == 7:  # CRC_SEL_HI
+                    self.crc_hi_sel = True
             else:
                 clr = bool((payload >> 6) & 1)
                 wait = bool((payload >> 5) & 1)
@@ -1556,8 +1683,8 @@ class ChronoWireISS:
                 ctx.y = imm & 0xFFFF
             elif dst == 3:  # PINDIRS
                 self._apply_pindir_write(sm, c.set_base, c.set_cnt_m1 + 1, imm)
-            elif dst == 4:  # JMP_BASE_LO
-                c.jmp_base = (c.jmp_base & 0x60) | (imm & 0x1F)
+            elif dst == 4:  # JMP_BASE_LO (preserve upper 3 bits [7:5] for 8-bit IMEM)
+                c.jmp_base = (c.jmp_base & 0xE0) | (imm & 0x1F)
             elif dst == 5:  # FE_TX_BIT
                 if not self.fe[sm].tx_ready:
                     stalled = True
@@ -1593,6 +1720,7 @@ class ChronoWireISS:
             "glb_irq": self.glb_irq,
             "crc_state": self.crc.state,
             "crc_result": self.crc.result,
+            "crc_hi_sel": self.crc_hi_sel,
             "sm": [
                 {
                     "pc": self.ctx[i].pc,

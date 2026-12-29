@@ -46,7 +46,7 @@ from tools.asm import (
 # ---------------------------------------------------------------------------
 
 def unpack_sm_ctx(val: int) -> Dict[str, int]:
-    """Unpack 135-bit cw_pkg::sm_ctx_t matching src/cw_pkg.sv exactly.
+    """Unpack 136-bit cw_pkg::sm_ctx_t matching src/cw_pkg.sv exactly.
 
     Layout (LSB -> MSB):
       irq_waiting [0]       (1b)
@@ -60,7 +60,7 @@ def unpack_sm_ctx(val: int) -> Dict[str, int]:
       osr         [95:80]   (16b)
       y           [111:96]  (16b)
       x           [127:112] (16b)
-      pc          [134:128] (7b)
+      pc          [135:128] (8b)
     """
     return {
         "irq_waiting": (val >> 0) & 0x1,
@@ -74,7 +74,7 @@ def unpack_sm_ctx(val: int) -> Dict[str, int]:
         "osr": (val >> 80) & 0xFFFF,
         "y": (val >> 96) & 0xFFFF,
         "x": (val >> 112) & 0xFFFF,
-        "pc": (val >> 128) & 0x7F,
+        "pc": (val >> 128) & 0xFF,
     }
 
 
@@ -103,6 +103,8 @@ def read_rtl_state(dut, sm: int = 0) -> Dict[str, object]:
         "uio_in": int(dut.dbg_uio_in.value),
         "glb_irq": int(dut.dbg_glb_irq.value),
         "jmp_base": int(jmp_base.value),
+        "crc_hi_sel": int(dut.dbg_crc_hi_sel.value),
+        "crc_result": int(dut.dbg_crc_result.value),
     }
 
 
@@ -111,7 +113,7 @@ def read_iss_state(iss: ChronoWireISS, sm: int = 0) -> Dict[str, object]:
     # Note: sim/iss.py stores uio_out = out_bus[7:0], uo_out = out_bus[15:8]
     out_bus = ((iss.uo_out & 0xFF) << 8) | (iss.uio_out & 0xFF)
     return {
-        "pc": c.pc & 0x7F,
+        "pc": c.pc & 0xFF,
         "x": c.x & 0xFFFF,
         "y": c.y & 0xFFFF,
         "osr": c.osr & 0xFFFF,
@@ -130,7 +132,9 @@ def read_iss_state(iss: ChronoWireISS, sm: int = 0) -> Dict[str, object]:
         "uio_oe": iss.uio_oe & 0xFF,
         "uio_in": iss.uio_in & 0xFF,
         "glb_irq": iss.glb_irq & 0xFF,
-        "jmp_base": iss.cfg[sm].jmp_base & 0x7F,
+        "jmp_base": iss.cfg[sm].jmp_base & 0xFF,
+        "crc_hi_sel": 1 if iss.crc_hi_sel else 0,
+        "crc_result": iss.crc.result & 0xFFFFFFFF,
     }
 
 
@@ -157,6 +161,9 @@ def init_dut_inputs(dut) -> None:
     dut.imem_wr.value = 0
     dut.imem_waddr.value = 0
     dut.imem_wdata.value = 0
+    dut.crc_reg_wr.value = 0
+    dut.crc_reg_addr.value = 0
+    dut.crc_reg_wdata.value = 0
     dut.host_tx_push0.value = 0
     dut.host_tx_wdata0.value = 0
     dut.host_rx_pop0.value = 0
@@ -175,6 +182,7 @@ def init_dut_inputs(dut) -> None:
     dut.fe_rx_data1.value = 0
     for s in (0, 1):
         getattr(dut, f"in_cfg{s}_clkdiv").value = 0
+        getattr(dut, f"in_cfg{s}_clkdiv_frac").value = 0
         getattr(dut, f"in_cfg{s}_in_base").value = 0
         getattr(dut, f"in_cfg{s}_out_base").value = 0
         getattr(dut, f"in_cfg{s}_set_base").value = 0
@@ -197,6 +205,7 @@ def init_dut_inputs(dut) -> None:
 
 def apply_cfg_to_dut(dut, sm: int, cfg: SmConfig) -> None:
     getattr(dut, f"in_cfg{sm}_clkdiv").value = cfg.clkdiv
+    getattr(dut, f"in_cfg{sm}_clkdiv_frac").value = cfg.clkdiv_frac & 0xFF
     getattr(dut, f"in_cfg{sm}_in_base").value = cfg.in_base
     getattr(dut, f"in_cfg{sm}_out_base").value = cfg.out_base
     getattr(dut, f"in_cfg{sm}_set_base").value = cfg.set_base
@@ -217,6 +226,19 @@ def apply_cfg_to_dut(dut, sm: int, cfg: SmConfig) -> None:
     getattr(dut, f"in_cfg{sm}_status_sel").value = cfg.status_sel
 
 
+_DIRTY_IMEM_ADDRS: set[int] = set()
+
+
+async def write_crc_reg_both(dut, iss: ChronoWireISS, addr: int, val: int) -> None:
+    dut.crc_reg_wr.value = 1
+    dut.crc_reg_addr.value = addr & 0x7
+    dut.crc_reg_wdata.value = val & 0xFFFFFFFF
+    await RisingEdge(dut.clk)
+    await FallingEdge(dut.clk)
+    dut.crc_reg_wr.value = 0
+    iss.crc.write_reg(addr & 0x7, val & 0xFFFFFFFF)
+
+
 async def load_and_reset_scenario(
     dut,
     iss: ChronoWireISS,
@@ -227,13 +249,12 @@ async def load_and_reset_scenario(
     ext_uio_oe: int,
     ext_uio_out: int,
     ext_ui_in_proto: int,
+    crc_cfg: Optional[Tuple[int, int, int, int]] = None,
 ) -> None:
-    """Load identical program, CSR config, TX FIFO, and initial pins into RTL & ISS."""
+    """Load identical program, CSR config, TX FIFO, CRC config, and initial pins into RTL & ISS."""
+    global _DIRTY_IMEM_ADDRS
     await FallingEdge(dut.clk)
     dut.en.value = 0
-    # Clear full IMEM (matching iss.reset(clear_imem=True)) then load program words
-    # Note: fast reset pulse via rst_n? No, just overwrite 0..127 or clear via host_wr.
-    # Use a temporary 1-cycle hard reset before cfg_load to zero cw_imem(RESET_MEM=1).
     dut.rst_n.value = 0
     await RisingEdge(dut.clk)
     await FallingEdge(dut.clk)
@@ -252,14 +273,27 @@ async def load_and_reset_scenario(
     await FallingEdge(dut.clk)
     dut.soft_rst.value = 0
 
-    # Load IMEM words into RTL
+    # Clear previously written SRAM addresses (IHP SRAM macro is not cleared by rst_n)
+    # and load the new program words into the 256x16 SRAM.
+    new_addrs = {(addr + i) & 0xFF for i in range(len(words))}
+    to_clear = sorted(_DIRTY_IMEM_ADDRS - new_addrs)
+    if to_clear:
+        dut.imem_wr.value = 1
+        dut.imem_wdata.value = 0x0000
+        for ca in to_clear:
+            dut.imem_waddr.value = ca
+            await RisingEdge(dut.clk)
+            await FallingEdge(dut.clk)
+        dut.imem_wr.value = 0
+
     dut.imem_wr.value = 1
     for i, w in enumerate(words):
-        dut.imem_waddr.value = (addr + i) & 0x7F
+        dut.imem_waddr.value = (addr + i) & 0xFF
         dut.imem_wdata.value = w & 0xFFFF
         await RisingEdge(dut.clk)
         await FallingEdge(dut.clk)
     dut.imem_wr.value = 0
+    _DIRTY_IMEM_ADDRS = new_addrs
 
     # Push initial TX FIFO bytes into RTL
     for b in tx_bytes:
@@ -281,7 +315,7 @@ async def load_and_reset_scenario(
     iss.reset(clear_imem=True)
     iss.cfg[0] = SmConfig(**cfg.__dict__)
     iss.load_program(words, addr=addr, sm=0)
-    iss.ctx[0].pc = cfg.jmp_base & 0x7F  # soft_rst loads pc <= cfg_jmp_base in RTL
+    iss.ctx[0].pc = cfg.jmp_base & 0xFF  # soft_rst loads pc <= cfg_jmp_base in RTL
     iss.push_tx(0, tx_bytes)
     iss.ext_uio_oe = ext_uio_oe & 0xFF
     iss.ext_uio_out = ext_uio_out & 0xFF
@@ -289,6 +323,14 @@ async def load_and_reset_scenario(
     iss.ext_ui_in_proto = ext_ui_in_proto & 0x7
     iss.sm_en = [True, False]
     iss._resolve_pins()
+
+    # Optional CRC configuration (poly, init, xorout, cfg_reg)
+    if crc_cfg is not None:
+        poly, init_v, xor_v, cfg_v = crc_cfg
+        await write_crc_reg_both(dut, iss, 0, poly)
+        await write_crc_reg_both(dut, iss, 1, init_v)
+        await write_crc_reg_both(dut, iss, 2, xor_v)
+        await write_crc_reg_both(dut, iss, 3, cfg_v)
 
 
 # ---------------------------------------------------------------------------
@@ -313,7 +355,11 @@ def gen_random_scenario(
     max_side = (1 << sideset_cnt) - 1 if sideset_cnt > 0 else 0
 
     prog_len = rng.randint(6, 20)
-    addr = rng.randint(0, 40)
+    # Exercise full 256x16 SRAM: half in lower bank (0..127), half in upper bank (128..235)
+    if rng.random() < 0.5:
+        addr = rng.randint(0, 127 - prog_len)
+    else:
+        addr = rng.randint(128, 255 - prog_len)
     wrap_bot = addr + rng.randint(0, 2)
     wrap_top = addr + prog_len - 1
     jmp_base = wrap_bot
@@ -323,9 +369,19 @@ def gen_random_scenario(
     autopush = rng.choice([True, False])
     autopull = rng.choice([True, False])
     push_thresh = rng.choice([0, 4, 8, 12, 15])
+    clkdiv_frac = rng.choice([0, 0, 64, 128, 136, 192, 255, rng.randint(0, 255)])
+
+    # Random CRC preset (covers 32-bit IEEE, 16-bit CCITT, 15-bit CAN, 5-bit USB)
+    crc_cfg = rng.choice([
+        (0x04C11DB7, 0xFFFFFFFF, 0xFFFFFFFF, 32 | (1 << 6) | (1 << 7)),
+        (0x1021, 0xFFFF, 0x0000, 16),
+        (0x4599, 0x0000, 0x0000, 15),
+        (0x05, 0x1F, 0x1F, 5 | (1 << 6) | (1 << 7)),
+    ])
 
     cfg = SmConfig(
         clkdiv=rng.choice([0, 0, 1, 2]),
+        clkdiv_frac=clkdiv_frac,
         in_base=rng.randint(0, 15),
         out_base=rng.randint(0, 15),
         set_base=rng.randint(0, 15),
@@ -343,7 +399,7 @@ def gen_random_scenario(
         autopush=autopush,
         autopull=autopull,
         push_thresh=push_thresh,
-        status_sel=rng.choice([0, 1]),  # tx_empty, rx_full
+        status_sel=rng.choice([0, 1, 7, 8, 9]),  # tx_empty, rx_full, v2 P2 selectors
     )
 
     def rnd_ss_delay() -> Tuple[Optional[int], int]:
@@ -351,9 +407,9 @@ def gen_random_scenario(
         delay = rng.choice([0, 0, 1, rng.randint(0, min(3, max_delay))])
         return side, delay
 
-    # Weighted opcode choices covering the entire core ISA (incl. WAIT)
+    # Weighted opcode choices covering the entire core ISA (incl. WAIT, OUT CRC, CRC_SEL_LO/HI)
     op_choices = ["SET", "MOV", "OUT", "IN", "JMP", "PUSH", "PULL", "IRQ", "WAIT", "CTRL"]
-    weights = [18, 20, 16, 16, 14, 7, 7, 6, 4, 3]
+    weights = [16, 18, 20, 16, 12, 6, 6, 5, 4, 8]
 
     words: List[int] = []
     for _ in range(prog_len):
@@ -368,17 +424,20 @@ def gen_random_scenario(
 
         elif op == "MOV":
             dst = rng.choice([0, 1, 2, 3, 4])  # PINS, X, Y, ISR, OSR
-            src = rng.choice([0, 1, 2, 3, 4, 5, 7])  # PINS, X, Y, ISR, OSR, STATUS, TS_LO
+            src = rng.choice([0, 1, 2, 3, 4, 5, 6, 7])  # PINS, X, Y, ISR, OSR, STATUS, CRC_LO, TS_LO
             mop = rng.choice([0, 1, 2])  # NONE, INV, BITREV
             w = encode_mov(dst, mop, src, side=side, delay=delay, sideset_cnt=sideset_cnt)
 
         elif op == "OUT":
-            dst = rng.choice([0, 1, 2, 3, 4, 5])  # PINS, X, Y, NULL, PINDIRS, PC
-            cnt = rng.choice([1, 2, 4, 5, 7, 8, 12, 16])
+            dst = rng.choice([0, 1, 2, 3, 4, 5, 7, 7])  # PINS, X, Y, NULL, PINDIRS, PC, CRC (2x weight)
+            if dst == 7:
+                cnt = rng.choice([1, 2, 3, 4, 5, 6, 7, 8, 16])  # exercise P5 1..8 & 16->8 clamp
+            else:
+                cnt = rng.choice([1, 2, 4, 5, 7, 8, 12, 16])
             w = encode_out(dst, cnt, side=side, delay=delay, sideset_cnt=sideset_cnt)
 
         elif op == "IN":
-            src = rng.choice([0, 1, 2, 3, 4, 6])  # PINS, X, Y, NULL, STATUS, TS
+            src = rng.choice([0, 1, 2, 3, 4, 6, 7])  # PINS, X, Y, NULL, STATUS, TS, CRC_LO
             cnt = rng.choice([1, 2, 4, 5, 7, 8, 12, 16])
             w = encode_in(src, cnt, side=side, delay=delay, sideset_cnt=sideset_cnt)
 
@@ -405,11 +464,12 @@ def gen_random_scenario(
 
         elif op == "CTRL":
             if strict_mode:
-                # CTRL_TS_RST / CTRL_TS_SNAP have documented subtle divergences
-                # tested explicitly in test_diff_fixed_regressions_and_known_divergences.
-                w = encode_mov(1, 0, 2, side=side, delay=delay, sideset_cnt=sideset_cnt)
+                # CTRL_TS_RST / CTRL_TS_SNAP have documented subtle divergences;
+                # exercise v2 P2/CRC commands (CRC_RST=2, CRC_SEL_LO=6, CRC_SEL_HI=7).
+                cmd = rng.choice([2, 6, 7])
+                w = encode_ctrl(cmd, side=side, delay=delay, sideset_cnt=sideset_cnt)
             else:
-                cmd = rng.choice([3, 4])
+                cmd = rng.choice([2, 3, 4, 6, 7])
                 w = encode_ctrl(cmd, side=side, delay=delay, sideset_cnt=sideset_cnt)
 
         else:  # WAIT
@@ -434,6 +494,7 @@ def gen_random_scenario(
         "ext_uio_oe": ext_uio_oe,
         "ext_uio_out": ext_uio_out,
         "ext_ui_in_proto": ext_ui_in_proto,
+        "crc_cfg": crc_cfg,
         "pin_seq": [
             (rng.randint(0, 0xFF), rng.randint(0, 0xFF), rng.randint(0, 0x7))
             for _ in range(64)
@@ -460,6 +521,8 @@ ALL_FIELDS = (
     "uio_oe",
     "glb_irq",
     "jmp_base",
+    "crc_hi_sel",
+    "crc_result",
 )
 
 
@@ -483,6 +546,18 @@ async def test_diff_fuzz_random(dut):
     await RisingEdge(dut.clk)
     dut.rst_n.value = 1
     await RisingEdge(dut.clk)
+    await FallingEdge(dut.clk)
+
+    # Zero-initialize entire 256x16 IHP SRAM macro once (behavioral model powers up as X)
+    dut.imem_wr.value = 1
+    dut.imem_wdata.value = 0x0000
+    for a in range(256):
+        dut.imem_waddr.value = a
+        await RisingEdge(dut.clk)
+        await FallingEdge(dut.clk)
+    dut.imem_wr.value = 0
+    global _DIRTY_IMEM_ADDRS
+    _DIRTY_IMEM_ADDRS = set()
 
     iss = ChronoWireISS(pipeline_2stage=True)
     rng = random.Random(seed)
@@ -507,6 +582,7 @@ async def test_diff_fuzz_random(dut):
             scen["ext_uio_oe"],
             scen["ext_uio_out"],
             scen["ext_ui_in_proto"],
+            crc_cfg=scen["crc_cfg"],
         )
 
         # Verify initial state matches before first step (currently at FallingEdge)
@@ -686,3 +762,81 @@ async def test_diff_fixed_regressions_and_known_divergences(dut):
     cocotb.log.info(
         "PASS: 7 ISS bug fixes verified against RTL; 3 remaining divergences characterized."
     )
+
+
+@cocotb.test()
+async def test_diff_v2_features(dut):
+    """Verify v2 P2/P5/P6 and 256x16 upper-bank SRAM match ISS cycle-by-cycle."""
+    clock = Clock(dut.clk, 10, unit="ns")
+    cocotb.start_soon(clock.start())
+
+    init_dut_inputs(dut)
+    dut.rst_n.value = 0
+    await RisingEdge(dut.clk)
+    await RisingEdge(dut.clk)
+    dut.rst_n.value = 1
+    await RisingEdge(dut.clk)
+    iss = ChronoWireISS(pipeline_2stage=True)
+
+    async def step_and_check(steps: int, label: str) -> None:
+        dut.en.value = 0b01
+        for cyc in range(steps):
+            await RisingEdge(dut.clk)
+            await ReadOnly()
+            iss.step(emul_en=True)
+            rtl_st = read_rtl_state(dut, sm=0)
+            iss_st = read_iss_state(iss, sm=0)
+            mism = diff_states(rtl_st, iss_st, ALL_FIELDS)
+            if mism:
+                raise AssertionError(f"v2 {label} mismatch at cycle {cyc}: {', '.join(mism)}")
+            await FallingEdge(dut.clk)
+
+    # 1. Upper-bank 256x16 SRAM execution @ addr=192 + SET JMP_BASE_LO preserves [7:5]
+    cfg_hi = SmConfig(wrap_bot=192, wrap_top=195, jmp_base=192, clkdiv=0, clkdiv_frac=64)
+    words_hi = [
+        encode_set(4, 2),          # SET JMP_BASE_LO, 2 -> jmp_base = 194 (0xC2)
+        encode_set(1, 13),         # SET X, 13
+        encode_set(2, 29),         # SET Y, 29
+        encode_jmp(0, 0),          # JMP 0 -> 194 (0xC2)
+    ]
+    await load_and_reset_scenario(dut, iss, cfg_hi, words_hi, 192, [], 0, 0, 0)
+    await step_and_check(24, "sram_upper_frac_clkdiv")
+    assert read_rtl_state(dut)["jmp_base"] == 194
+    assert read_rtl_state(dut)["pc"] == 194
+
+    # 2. P2 CRC_SEL_LO/HI + P5 OUT CRC, 8 (LSB-first IEEE CRC-32) + CTRL CRC_RST
+    crc32_cfg = (0x04C11DB7, 0xFFFFFFFF, 0xFFFFFFFF, 32 | (1 << 6) | (1 << 7))
+    cfg_c32 = SmConfig(
+        wrap_bot=160, wrap_top=168, jmp_base=160, out_right=True, in_right=False, autopull=False
+    )
+    words_c32 = [
+        encode_ctrl(2),            # CTRL CRC_RST
+        encode_push_pull(True, iff=False, block=True),   # PULL BLOCK
+        encode_out(7, 8),          # OUT CRC, 8
+        encode_ctrl(7),            # CTRL CRC_SEL_HI
+        encode_mov(1, 0, 6),       # MOV X, CRC_LO (reads [31:16])
+        encode_ctrl(6),            # CTRL CRC_SEL_LO
+        encode_mov(2, 0, 6),       # MOV Y, CRC_LO (reads [15:0])
+        encode_ctrl(2),            # CTRL CRC_RST (clears crc_hi_sel)
+        encode_jmp(0, 8),          # hold
+    ]
+    await load_and_reset_scenario(dut, iss, cfg_c32, words_c32, 160, [0x31], 0, 0, 0, crc_cfg=crc32_cfg)
+    await step_and_check(24, "crc32_sel_hi_lo_out8")
+    assert read_rtl_state(dut)["crc_hi_sel"] == 0
+
+    # 3. P5 OUT CRC, 8 (MSB-first) + OUT CRC, 3 + OUT CRC, 16 (clamped to 8)
+    ccitt_cfg = (0x1021, 0xFFFF, 0x0000, 16)
+    cfg_msb = SmConfig(wrap_bot=200, wrap_top=206, jmp_base=200, out_right=False)
+    words_msb = [
+        encode_ctrl(2),            # CTRL CRC_RST
+        encode_push_pull(True, iff=False, block=True),
+        encode_out(7, 8),          # OUT CRC, 8 (MSB-first)
+        encode_push_pull(True, iff=False, block=True),
+        encode_out(7, 3),          # OUT CRC, 3 (sub-byte MSB-first)
+        encode_out(7, 16),         # OUT CRC, 16 (clamps to 8 bits in RTL)
+        encode_jmp(0, 6),
+    ]
+    await load_and_reset_scenario(dut, iss, cfg_msb, words_msb, 200, [0xA5, 0x5E], 0, 0, 0, crc_cfg=ccitt_cfg)
+    await step_and_check(24, "crc_msb_subbyte_clamp")
+
+    cocotb.log.info("PASS: v2 features (256x16 upper SRAM, frac clkdiv, CRC_SEL_HI/LO, OUT CRC 3/8/16) match ISS 100%!")

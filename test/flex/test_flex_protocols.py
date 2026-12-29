@@ -901,3 +901,395 @@ async def test_fault_fuzz_ts_loopback(dut):
         f"clean CRC=0x{clean_crc:02X} deltas={clean_deltas}, "
         f"fuzz(0xFF) CRC=0x{fuzz_crc:02X} deltas={fuzz_deltas}!"
     )
+
+
+def _bitrev8(v: int) -> int:
+    r = 0
+    for _ in range(8):
+        r = (r << 1) | (v & 1)
+        v >>= 1
+    return r
+
+
+def _can_stuff_both(bits: list[int], n: int = 5) -> list[int]:
+    """ISO 11898 dual-polarity bit stuffer (stuff bit counts as bit 1 of next run)."""
+    out: list[int] = []
+    last = None
+    run = 0
+    for b in bits:
+        out.append(b)
+        if last is not None and b == last:
+            run += 1
+        else:
+            last = b
+            run = 1
+        if run == n:
+            s = b ^ 1
+            out.append(s)
+            last = s
+            run = 1
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 12. v2 P1 + P5: Full CAN 2.0B Dual-Polarity Stuffed Frame + HW CRC-15 Loopback
+# ---------------------------------------------------------------------------
+@cocotb.test()
+async def test_v2_can_2b_stuffed_frame(dut):
+    """GLS-safe CAN 2.0B frame (SOF + 29b ID/ctrl + 2B data + HW CRC-15) with P1 dual-pol N=5."""
+    host = await reset_and_init(dut)
+
+    # Program hardware CRC-15/CAN (POLY=0x4599, INIT=0, XOROUT=0, width=15, MSB-first)
+    await host.crc_write(CRC_REG_POLY, 0x4599)
+    await host.crc_write(CRC_REG_INIT, 0x0000)
+    await host.crc_write(CRC_REG_XOROUT, 0x0000)
+    await host.crc_write(CRC_REG_FAULT_MASK, 0x0000)
+    await host.crc_write(CRC_REG_CFG, 15)
+
+    # SOF (1b '0') + 4B CAN 2.0B extended ID/IDE/RTR/DLC + 2B data + 15b HW CRC-15 = 64b (8 bytes)
+    frame_bytes = [0x00, 0xFF, 0x81, 0xE0, 0x00, 0xFF]  # triggers BOTH 0->1 and 1->0 N=5 stuffing!
+    crc_bits_in = [0] + bytes_to_msb_bits(frame_bytes)
+    exp_crc15 = crc_msb(crc_bits_in, 15, 0x4599, 0x0000, 0x0000)
+    exp_frame_bits = crc_bits_in + [(exp_crc15 >> (14 - i)) & 1 for i in range(15)]
+    assert len(exp_frame_bits) == 64
+    exp_wire_bits = _can_stuff_both(exp_frame_bits, n=5)
+
+    # Note: prepare byte 0 CRC+OSR BEFORE issuing SET FE_TX_BIT, 0 so SOF->byte0
+    # transition is 100% back-to-back with zero TX_IDLE gap!
+    tx_asm = f"""
+    .program can_2b_tx
+    .sideset 0
+        CTRL FE_FLUSH
+        CTRL CRC_RST
+        SET X, 0
+        MOV OSR, X
+        OUT CRC, 1
+        PULL BLOCK
+        MOV X, OSR
+        OUT CRC, 8
+        MOV OSR, X
+        OUT NULL, 8
+        SET Y, {len(frame_bytes) - 2}
+        SET FE_TX_BIT, 0
+        OUT FE_TX, 8
+    bloop:
+        PULL BLOCK
+        MOV X, OSR
+        OUT CRC, 8
+        MOV OSR, X
+        OUT NULL, 8
+        OUT FE_TX, 8
+        JMP Y-- bloop
+        CTRL CRC_SEL_LO
+        MOV X, CRC_LO
+        MOV OSR, X
+        OUT NULL, 1
+        OUT FE_TX, 8
+        OUT FE_TX, 7
+        IRQ 0
+    done:
+        JMP done
+    """
+    rx_asm = """
+    .program can_2b_rx
+    .sideset 0
+    .org 64
+    .jmp_base 64
+    .wrap_target
+        WAIT 1 FE RX_BYTE
+        IN FE_RX, 8
+        PUSH BLOCK
+    .wrap
+    """
+    ptx = assemble(tx_asm)
+    prx = assemble(rx_asm)
+    await host.write_imem(0, ptx.words)
+    await host.write_imem(64, prx.words)
+
+    period = 12  # 12 clk/bit (0x00C0, 5 Mbit/s @ 60 MHz) -> max 5-bit run <= 66 cycles (5.5 bit times)
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "out_right": 0,
+        "wrap_bot": ptx.wrap_bot, "wrap_top": ptx.wrap_top, "jmp_base": 0,
+        "codec_mode": 0, "diff_en": 0, "fe_tx_en": 1, "fe_rx_en": 0,
+        "stuff_n": 5, "stuff_pol": 0, "stuff_both_pol": 1,
+        "fe_period_q8_4": period << 4, "fe_out_pin": 9,  # uo_out[1]
+    })
+    await host.load_sm_config(1, {
+        "clkdiv": 0, "in_right": 0,
+        "wrap_bot": prx.wrap_bot, "wrap_top": prx.wrap_top, "jmp_base": 64,
+        "codec_mode": 0, "diff_en": 0, "fe_tx_en": 0, "fe_rx_en": 1,
+        "stuff_n": 5, "stuff_pol": 0, "stuff_both_pol": 1,
+        "fe_period_q8_4": period << 4, "fe_in_pin": 2,   # uio_in[2]
+    })
+
+    # Idle recessive HIGH on uio_in[2]
+    dut.uio_in.value = 0x04
+    await ClockCycles(dut.clk, 4)
+    await host.ctrl(0x18)  # soft_rst + clear IRQs
+
+    stop_wire = False
+    max_run = 0
+    cur_run = 0
+    prev_bit = 1
+    saw_low = False
+    end_cyc = len(exp_wire_bits) * period + (period // 2)
+
+    async def wire_loop():
+        nonlocal max_run, cur_run, prev_bit, saw_low
+        tog = 0
+        cyc_after_start = 0
+        while not stop_wire:
+            if saw_low and cyc_after_start >= end_cyc:
+                # Keepalive transitions after EOF so RX doesn't flag a fake idle stuff error
+                if cyc_after_start == end_cyc:
+                    tog = 1 ^ prev_bit
+                elif ((cyc_after_start - end_cyc) % period) == 0:
+                    tog ^= 1
+                dut.uio_in.value = tog << 2
+                cyc_after_start += 1
+            else:
+                b = (int(dut.uo_out.value) >> 1) & 1
+                dut.uio_in.value = b << 2
+                if b == 0:
+                    saw_low = True
+                if saw_low:
+                    cyc_after_start += 1
+                if b == prev_bit:
+                    cur_run += 1
+                    if saw_low and cur_run > max_run:
+                        max_run = cur_run
+                else:
+                    prev_bit = b
+                    cur_run = 1
+            await ClockCycles(dut.clk, 1)
+
+    # Pre-load first 4 bytes into TX FIFO, start SM0+SM1, then immediately stream
+    # remaining 2 bytes in one burst as soon as space opens, before draining RX FIFO.
+    await host.push_tx(0, frame_bytes[:4])
+    wtask = cocotb.start_soon(wire_loop())
+    await host.ctrl(0x03)
+
+    got_rx: list[int] = []
+    tx_done = False
+    waited = 0
+    while len(got_rx) < 8 and waited < 4000:
+        if not tx_done:
+            _, tx_lvl = await host.read_fifo_levels(0)
+            if tx_lvl <= 2:
+                await host.push_tx(0, frame_bytes[4:])
+                tx_done = True
+            else:
+                await ClockCycles(dut.clk, 10)
+                waited += 10
+            continue
+        rx_lvl, _ = await host.read_fifo_levels(1)
+        if rx_lvl > 0:
+            got_rx.extend(await host.pull_rx(1, rx_lvl))
+        else:
+            await ClockCycles(dut.clk, 10)
+            waited += 10
+
+    csr02 = await host.read_csr(0x02)
+    hw_crc15 = await host.crc_read(CRC_REG_RESULT)
+    stop_wire = True
+    await wtask
+
+    assert len(got_rx) == 8, f"CAN 2.0B RX timeout: got {len(got_rx)} bytes ({got_rx})"
+    # cw_front_end assembles bytes LSB-first; CAN 2.0B wire is MSB-first
+    rx_bits: list[int] = []
+    for rb in got_rx:
+        rx_bits.extend([(rb >> i) & 1 for i in range(8)])
+
+    stuff_err1 = (csr02 >> 3) & 1
+    max_allowed_run = int(5.5 * period)
+    assert stuff_err1 == 0, f"CAN 2.0B stuff_err=1 (CSR 0x02={hex(csr02)})"
+    assert max_run <= max_allowed_run, f"CAN 2.0B max wire run exceeded 5.5 bit times: {max_run} cyc > {max_allowed_run}"
+    assert hw_crc15 == exp_crc15, f"CAN 2.0B HW CRC-15 mismatch: 0x{hw_crc15:04X} != 0x{exp_crc15:04X}"
+    assert rx_bits == exp_frame_bits, (
+        f"CAN 2.0B frame mismatch!\n"
+        f"  got bytes (MSB): {[hex(_bitrev8(b)) for b in got_rx]}\n"
+        f"  exp bytes (MSB): {[hex(int(''.join(str(x) for x in exp_frame_bits[8*i:8*i+8]), 2)) for i in range(8)]}"
+    )
+    dut._log.info(
+        f"PASS: v2 CAN 2.0B dual-pol N=5 stuffed frame (64b = SOF+48b+CRC15=0x{hw_crc15:04X}), "
+        f"stuff_err=0, max_run={max_run} cyc (<={max_allowed_run}), wire_bits={len(exp_wire_bits)}!"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 13. v2 P2 + P5: 10BASE-T Manchester Loopback + Autonomous 4-Byte CRC-32 FCS
+# ---------------------------------------------------------------------------
+@cocotb.test()
+async def test_v2_eth_10baset_auto_fcs(dut):
+    """GLS-safe 10BASE-T (60 MHz, 6 clk/bit = 0x0060) using OUT FE_TX/CRC,8 + CRC_SEL_LO/HI."""
+    import zlib
+    host = await reset_and_init(dut)
+
+    payload = [0xDE, 0xAD, 0xBE, 0xEF]
+    exp_fcs = zlib.crc32(bytes(payload)) & 0xFFFFFFFF
+    exp_fcs_bytes = [(exp_fcs >> (8 * i)) & 0xFF for i in range(4)]  # IEEE 802.3 LSB-first
+    exp_frame = ([0x55] * 7) + [0xD5] + payload + exp_fcs_bytes
+
+    # Configure hardware CRC-32/IEEE (POLY=0x04C11DB7, INIT/XOROUT=0xFFFFFFFF, ref_in=1, ref_out=1)
+    await host.crc_write(CRC_REG_POLY, 0x04C11DB7)
+    await host.crc_write(CRC_REG_INIT, 0xFFFFFFFF)
+    await host.crc_write(CRC_REG_XOROUT, 0xFFFFFFFF)
+    await host.crc_write(CRC_REG_FAULT_MASK, 0x00000000)
+    await host.crc_write(CRC_REG_CFG, 32 | (1 << 6) | (1 << 7))
+
+    # SM0: generate 7B Preamble (0x55) + SFD (0xD5) in-firmware, then stream 4B payload
+    # via OUT CRC, 8 + OUT FE_TX, 8, then autonomously append 4B CRC-32 FCS via
+    # CTRL CRC_SEL_LO/HI with ZERO host CRC polling!
+    tx_asm = """
+    .program eth_auto_fcs_tx
+    .sideset 0
+        CTRL FE_FLUSH
+        CTRL CRC_RST
+        SET X, 5
+        SET Y, 13
+    pre_lp:
+        MOV OSR, X
+        OUT FE_TX, 4
+        JMP Y-- pre_lp
+        MOV OSR, X
+        OUT FE_TX, 4
+        SET X, 13
+        MOV OSR, X
+        OUT FE_TX, 4
+        SET Y, 3
+    pay_lp:
+        PULL BLOCK
+        MOV X, OSR
+        OUT CRC, 8
+        MOV OSR, X
+        OUT FE_TX, 8
+        JMP Y-- pay_lp
+        CTRL CRC_SEL_LO
+        MOV X, CRC_LO
+        MOV OSR, X
+        OUT FE_TX, 8
+        OUT FE_TX, 8
+        CTRL CRC_SEL_HI
+        MOV X, CRC_LO
+        MOV OSR, X
+        OUT FE_TX, 8
+        OUT FE_TX, 8
+        IRQ 0
+    done:
+        JMP done
+    """
+    # SM1: Manchester + DPLL RX skips 7B preamble + 1B SFD + 4B payload (12 bytes)
+    # and captures the 4-byte autonomous FCS directly into RX FIFO (zero overflow @ 6 clk/bit!)
+    rx_asm = """
+    .program eth_auto_fcs_rx
+    .sideset 0
+    .org 64
+    .jmp_base 64
+        SET Y, 11
+    skip_lp:
+        WAIT 1 FE RX_BYTE
+        IN FE_RX, 8
+        JMP Y-- skip_lp
+        SET Y, 3
+    fcs_lp:
+        WAIT 1 FE RX_BYTE
+        IN FE_RX, 8
+        PUSH BLOCK
+        JMP Y-- fcs_lp
+    done:
+        JMP done
+    """
+    ptx = assemble(tx_asm)
+    prx = assemble(rx_asm)
+    await host.write_imem(0, ptx.words)
+    await host.write_imem(64, prx.words)
+
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "out_right": 1, "autopull": 0,
+        "wrap_bot": ptx.wrap_bot, "wrap_top": ptx.wrap_top, "jmp_base": 0,
+        "codec_mode": 2, "diff_en": 1, "fe_tx_en": 1, "fe_rx_en": 0,
+        "dpll_en": 0, "stuff_n": 0,
+        "fe_period_q8_4": 0x0060, "fe_out_pin": 2,  # TD+=uio[2], TD-=uio[3]
+    })
+    # Idle J (TD+=1, TD-=0) before enabling SM1 RX
+    dut.uio_in.value = 0x04
+    await ClockCycles(dut.clk, 4)
+
+    await host.load_sm_config(1, {
+        "clkdiv": 0, "in_right": 0,
+        "wrap_bot": prx.wrap_bot, "wrap_top": prx.wrap_top, "jmp_base": 64,
+        "codec_mode": 2, "diff_en": 1, "fe_tx_en": 0, "fe_rx_en": 1,
+        "dpll_en": 1, "dpll_gain": 2, "stuff_n": 0,
+        "fe_period_q8_4": 0x0060, "fe_in_pin": 2,   # TD+=uio[2], TD-=uio[3]
+    })
+
+    # Record raw differential TD+/TD- half-bit runs (3 clk = 1T/2, 6 clk = 1T) to verify ALL 16 bytes
+    stop_wire = False
+    half_bits: list[int] = []
+    started = False
+    prev_td = 1
+    cur_run = 0
+
+    async def wire_loop():
+        nonlocal started, prev_td, cur_run
+        while not stop_wire:
+            out_v = int(dut.uio_out.value) & 0x0C
+            dut.uio_in.value = out_v
+            td_p = (out_v >> 2) & 1
+            if not started:
+                if td_p == 0:
+                    started = True
+                    prev_td = 0
+                    cur_run = 1
+            else:
+                if td_p == prev_td:
+                    cur_run += 1
+                else:
+                    # 1 half-bit = 3 clk, 2 half-bits = 6 clk
+                    n_hb = round(cur_run / 3.0)
+                    assert 2 <= cur_run <= 7, f"10BASE-T Manchester timing violation: run={cur_run} clk"
+                    half_bits.extend([prev_td] * n_hb)
+                    prev_td = td_p
+                    cur_run = 1
+            await ClockCycles(dut.clk, 1)
+
+    await host.write_csr(0x09, 0x8A)  # default 50/50 barrel wheel (P5 byte-wide needs no 75/25!)
+    await host.ctrl(0x18)             # soft_rst + clear IRQs
+    await host.push_tx(0, payload)
+    wtask = cocotb.start_soon(wire_loop())
+    await host.ctrl(0x03)             # enable SM0 + SM1
+
+    got_fcs = await wait_rx_bytes(host, 1, 4, timeout_cycles=2000)
+    await ClockCycles(dut.clk, 10)
+    stop_wire = True
+    await wtask
+
+    # Flush final half-bit sample and decode full 16-byte Manchester frame from the wire
+    if started and cur_run >= 2:
+        half_bits.extend([prev_td] * min(2, round(cur_run / 3.0)))
+    # First symbol starts with preamble bit '1' -> Manchester (0, 1); pad trailing idle if odd
+    total_bits = len(exp_frame) * 8
+    assert len(half_bits) >= total_bits * 2 - 1, (
+        f"Too few Manchester half-bits captured: {len(half_bits)} (expected {total_bits * 2})"
+    )
+    if len(half_bits) == total_bits * 2 - 1:
+        half_bits.append(1)
+    wire_bits = [half_bits[2 * i + 1] for i in range(total_bits)]
+    wire_bytes = [
+        sum(wire_bits[8 * bi + k] << k for k in range(8))
+        for bi in range(len(exp_frame))
+    ]
+
+    assert wire_bytes == exp_frame, (
+        f"10BASE-T full wire frame mismatch!\n"
+        f"  got: {[hex(x) for x in wire_bytes]}\n"
+        f"  exp: {[hex(x) for x in exp_frame]}"
+    )
+    assert got_fcs == exp_fcs_bytes, (
+        f"10BASE-T SM1 RX autonomous FCS mismatch: {[hex(x) for x in got_fcs]} != {[hex(x) for x in exp_fcs_bytes]}"
+    )
+    dut._log.info(
+        f"PASS: v2 10BASE-T (6 clk/bit @ 60 MHz, 50/50 wheel): "
+        f"7B preamble + SFD + 4B payload + auto 4B CRC-32 FCS=0x{exp_fcs:08X} "
+        f"(wire_bytes=16, rx_fcs={[hex(x) for x in got_fcs]})!"
+    )
