@@ -486,18 +486,25 @@ class TestRp2350LoaderVsBfm(unittest.TestCase):
             "dpll_en": 1,
             "stuff_n": 6,
             "stuff_pol": 1,
+            "stuff_both_pol": 1,
             "dpll_gain": 3,
             "fe_period_q8_4": 0x0280,
             "fe_out_pin": 2,
             "fe_in_pin": 4,
             "status_sel": 6,
+            "clkdiv_frac": 136,
         }
         dut, bfm, spi, loader, cs, *_ = self._pair()
         _run_coro(bfm.load_sm_config(0, cfg))
         loader.load_sm_config(0, cfg)
         _run_coro(bfm.load_sm_config(1, cfg))
         loader.load_sm_config(1, cfg)
-        self.assertEqual(len(spi.frames), 32)
+        self.assertEqual(len(spi.frames), 34)
+        # Verify FE_CFG1[7] (stuff_both_pol=1) and Q16.8 clkdiv_frac CSRs (0x30/0x50)
+        self.assertEqual(spi.frames[0x0B], [0x03, 0x2B, 0xBE])
+        self.assertEqual(spi.frames[16], [0x03, 0x30, 136])
+        self.assertEqual(spi.frames[17 + 0x0B], [0x03, 0x4B, 0xBE])
+        self.assertEqual(spi.frames[33], [0x03, 0x50, 136])
         self.assertFramesMatchBfm(dut, spi, cs)
 
     def test_reset_chip_hw_and_soft(self):
@@ -532,6 +539,15 @@ class TestRp2350LoaderVsBfm(unittest.TestCase):
         self.assertEqual(seen, [[0x03, 0x20, 0x11, 0x22], [0x04, 0x20, 0x00, 0x00]])
         self.assertEqual(got, [0xAA, 0xBB])
         self.assertEqual(cs.val, 1)
+
+    def test_load_sm_config_v2_defaults_backward_compat(self):
+        # Without stuff_both_pol or clkdiv_frac, FE_CFG1[7] stays 0 and 0x30/0x50 are not written
+        cs = _MockPin(1)
+        spi = _MockSPI(cs)
+        loader = ldr.ChronoWireLoader(spi=spi, cs_n=cs)
+        loader.load_sm_config(0, {"stuff_n": 5, "stuff_pol": 1, "dpll_gain": 2})
+        self.assertEqual(len(spi.frames), 16)
+        self.assertEqual(spi.frames[0x0B], [0x03, 0x2B, 0x2D])  # bit7=0
 
     def test_validation_errors(self):
         _dut, _bfm, _spi, loader, *_ = self._pair()

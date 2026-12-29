@@ -468,6 +468,7 @@ class ChronoWireLoader:
             (get("stuff_n", 0) & 0x7)
             | ((get("stuff_pol", 0) & 0x1) << 3)
             | ((get("dpll_gain", 0) & 0x7) << 4)
+            | ((get("stuff_both_pol", 0) & 0x1) << 7)
         )
 
         fe_period = get("fe_period_q8_4", 0) & 0xFFFF
