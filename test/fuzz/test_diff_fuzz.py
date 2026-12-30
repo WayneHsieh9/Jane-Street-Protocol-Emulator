@@ -79,8 +79,8 @@ def unpack_sm_ctx(val: int) -> Dict[str, int]:
 
 
 def unpack_fifo(mem_packed: int, rptr: int, cnt: int) -> List[int]:
-    slots = [(mem_packed >> (8 * i)) & 0xFF for i in range(4)]
-    return [slots[(rptr + i) & 3] for i in range(cnt)]
+    slots = [(mem_packed >> (8 * i)) & 0xFF for i in range(16)]
+    return [slots[(rptr + i) & 0xF] for i in range(cnt)]
 
 
 def read_rtl_state(dut, sm: int = 0) -> Dict[str, object]:
@@ -691,10 +691,10 @@ async def test_diff_fixed_regressions_and_known_divergences(dut):
 
     # Fixed #3: IN autopush stall when RX FIFO full preserves ISR/isr_cnt
     cfg3 = SmConfig(in_right=False, autopush=True, push_thresh=8, wrap_bot=0, wrap_top=1, jmp_base=0)
-    words3 = [encode_set(1, 0x1F), encode_in(1, 8)]  # fill RX FIFO 4 times, then stall on 5th
+    words3 = [encode_set(1, 0x1F), encode_in(1, 8)]  # fill RX FIFO 16 times, then stall on 17th
     await load_and_reset_scenario(dut, iss, cfg3, words3, 0, [], 0, 0, 0)
     dut.en.value = 1
-    for _ in range(20):
+    for _ in range(72):
         await RisingEdge(dut.clk); await ReadOnly(); iss.step()
         assert read_rtl_state(dut)["isr"] == read_iss_state(iss)["isr"]
         assert read_rtl_state(dut)["isr_cnt"] == read_iss_state(iss)["isr_cnt"]

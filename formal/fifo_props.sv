@@ -60,46 +60,46 @@ module cw_fifo_formal #(
     end
   end
 
-  // Reference shadow queue for exact full-depth data integrity proof
-  reg [DATA_W-1:0] ref_q [0:DEPTH-1];
+  // Symbolic tracking scoreboard (O(1) state, scales cleanly to DEPTH=16+):
+  // proves exact full-depth FIFO ordering & FWFT data integrity across any
+  // arbitrary push/pop sequence and wraparound without a DEPTH-entry shift mux.
+  (* anyconst *) reg [7:0] f_track_id;
+  reg [7:0]        f_in_cnt;
+  reg [7:0]        f_out_cnt;
+  reg [DATA_W-1:0] f_track_data;
+  reg              f_track_active;
   reg [CNT_W-1:0]  ref_cnt;
 
   wire accept_push = push && !full;
   wire accept_pop  = pop  && !empty;
 
-  integer i;
   always @(posedge clk) begin
     if (!rst_n || clr) begin
-      ref_cnt <= '0;
-      for (i = 0; i < DEPTH; i = i + 1) begin
-        ref_q[i] <= '0;
-      end
+      ref_cnt        <= '0;
+      f_in_cnt       <= 8'd0;
+      f_out_cnt      <= 8'd0;
+      f_track_data   <= '0;
+      f_track_active <= 1'b0;
     end else begin
+      if (accept_push) begin
+        f_in_cnt <= f_in_cnt + 8'd1;
+        if (f_in_cnt == f_track_id) begin
+          f_track_data   <= wr_data;
+          f_track_active <= 1'b1;
+        end
+      end
+
+      if (accept_pop) begin
+        f_out_cnt <= f_out_cnt + 8'd1;
+        if (f_track_active && (f_out_cnt == f_track_id)) begin
+          f_track_active <= 1'b0;
+        end
+      end
+
       case ({accept_push, accept_pop})
-        2'b10: begin
-          ref_q[ref_cnt] <= wr_data;
-          ref_cnt <= ref_cnt + {{(CNT_W - 1){1'b0}}, 1'b1};
-        end
-        2'b01: begin
-          for (i = 0; i < DEPTH - 1; i = i + 1) begin
-            ref_q[i] <= ref_q[i + 1];
-          end
-          ref_q[DEPTH - 1] <= '0;
-          ref_cnt <= ref_cnt - {{(CNT_W - 1){1'b0}}, 1'b1};
-        end
-        2'b11: begin
-          for (i = 0; i < DEPTH - 1; i = i + 1) begin
-            if (i == ref_cnt - 1) begin
-              ref_q[i] <= wr_data;
-            end else begin
-              ref_q[i] <= ref_q[i + 1];
-            end
-          end
-          // ref_cnt unchanged
-        end
-        default: begin
-          // Hold state (also verifies overflow/underflow attempts do not corrupt)
-        end
+        2'b10:   ref_cnt <= ref_cnt + {{(CNT_W - 1){1'b0}}, 1'b1};
+        2'b01:   ref_cnt <= ref_cnt - {{(CNT_W - 1){1'b0}}, 1'b1};
+        default: ref_cnt <= ref_cnt;
       endcase
     end
   end
@@ -121,11 +121,12 @@ module cw_fifo_formal #(
       assert (full  == (count == DEPTH[CNT_W-1:0]));
       assert (!(full && empty));
 
-      // 3. Exact FWFT head data integrity (zero when empty)
+      // 3. Exact FWFT head data integrity (zero when empty; symbolic match at head)
       if (empty) begin
         assert (rd_data == '0);
-      end else begin
-        assert (rd_data == ref_q[0]);
+        assert (!(f_track_active && (f_out_cnt == f_track_id)));
+      end else if (f_track_active && (f_out_cnt == f_track_id)) begin
+        assert (rd_data == f_track_data);
       end
 
       // 4. Synchronous clear restores empty state

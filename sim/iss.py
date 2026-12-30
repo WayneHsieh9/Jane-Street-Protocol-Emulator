@@ -20,7 +20,7 @@ from typing import Deque, Dict, List, Optional, Sequence, Tuple
 
 IMEM_DEPTH = 256
 NUM_SM = 2
-FIFO_DEPTH = 4
+FIFO_DEPTH = 16
 
 # Opcodes
 OP_JMP = 0b000
@@ -1043,9 +1043,21 @@ class ChronoWireISS:
         if addr == CSR_SM1_PC:
             return self.ctx[1].pc & 0xFF
         if addr == CSR_FIFO_LVL_0:
-            return ((self.rx_fifo[0].count & 0xF) << 4) | (self.tx_fifo[0].count & 0xF)
+            tx_sat = min(self.tx_fifo[0].count, 0xF)
+            rx_sat = min(self.rx_fifo[0].count, 0xF)
+            return ((rx_sat & 0xF) << 4) | (tx_sat & 0xF)
         if addr == CSR_FIFO_LVL_1:
-            return ((self.rx_fifo[1].count & 0xF) << 4) | (self.tx_fifo[1].count & 0xF)
+            tx_sat = min(self.tx_fifo[1].count, 0xF)
+            rx_sat = min(self.rx_fifo[1].count, 0xF)
+            return ((rx_sat & 0xF) << 4) | (tx_sat & 0xF)
+        if addr == 0x0E:
+            return self.tx_fifo[0].count & 0x1F
+        if addr == 0x0F:
+            return self.rx_fifo[0].count & 0x1F
+        if addr == 0x10:
+            return self.tx_fifo[1].count & 0x1F
+        if addr == 0x11:
+            return self.rx_fifo[1].count & 0x1F
         if addr == CSR_SM0_CLKDIV_FRAC:
             return self.cfg[0].clkdiv_frac & 0xFF
         if addr == CSR_SM1_CLKDIV_FRAC:

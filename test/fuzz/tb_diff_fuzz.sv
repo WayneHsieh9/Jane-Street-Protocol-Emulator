@@ -84,18 +84,18 @@ module tb_diff_fuzz (
   output logic [7:0]   dbg_jmp_base1,
 
   // FIFO contents readback (flat packed mem + pointers + count)
-  output logic [31:0]  dbg_tx0_mem,
-  output logic [1:0]   dbg_tx0_rptr,
-  output logic [2:0]   dbg_tx0_cnt,
-  output logic [31:0]  dbg_rx0_mem,
-  output logic [1:0]   dbg_rx0_rptr,
-  output logic [2:0]   dbg_rx0_cnt,
-  output logic [31:0]  dbg_tx1_mem,
-  output logic [1:0]   dbg_tx1_rptr,
-  output logic [2:0]   dbg_tx1_cnt,
-  output logic [31:0]  dbg_rx1_mem,
-  output logic [1:0]   dbg_rx1_rptr,
-  output logic [2:0]   dbg_rx1_cnt,
+  output logic [127:0] dbg_tx0_mem,
+  output logic [3:0]   dbg_tx0_rptr,
+  output logic [4:0]   dbg_tx0_cnt,
+  output logic [127:0] dbg_rx0_mem,
+  output logic [3:0]   dbg_rx0_rptr,
+  output logic [4:0]   dbg_rx0_cnt,
+  output logic [127:0] dbg_tx1_mem,
+  output logic [3:0]   dbg_tx1_rptr,
+  output logic [4:0]   dbg_tx1_cnt,
+  output logic [127:0] dbg_rx1_mem,
+  output logic [3:0]   dbg_rx1_rptr,
+  output logic [4:0]   dbg_rx1_cnt,
 
   // Step & CRC status
   output logic         dbg_stalled0,
@@ -157,12 +157,12 @@ module tb_diff_fuzz (
 
   logic [7:0]  tx_rdata0, tx_rdata1;
   logic        tx_empty0, tx_empty1, tx_full0, tx_full1;
-  logic [2:0]  tx_count0, tx_count1;
+  logic [4:0]  tx_count0, tx_count1;
   logic        sm_tx_pop0, sm_tx_pop1;
 
   logic [7:0]  rx_rdata0, rx_rdata1;
   logic        rx_empty0, rx_empty1, rx_full0, rx_full1;
-  logic [2:0]  rx_count0, rx_count1;
+  logic [4:0]  rx_count0, rx_count1;
   logic        sm_rx_push0, sm_rx_push1;
   logic [7:0]  sm_rx_wdata0, sm_rx_wdata1;
 
@@ -215,7 +215,7 @@ module tb_diff_fuzz (
   );
 
   // -------------------------------------------------------------------------
-  // TX / RX FIFOs (4 x 8-bit)
+  // TX / RX FIFOs (16 x 8-bit)
   // -------------------------------------------------------------------------
   cw_fifo u_tx_fifo0 (
     .clk(clk), .rst_n(rst_n), .clr(soft_rst),
@@ -348,6 +348,7 @@ module tb_diff_fuzz (
     .fe_rx_data0       (fe_rx_data0),           .fe_rx_data1       (fe_rx_data1),
     .fe_rx_bit0        (1'b0),                  .fe_rx_bit1        (1'b0),
     .fe_dpll_unlock0   (1'b0),                  .fe_dpll_unlock1   (1'b0),
+    .fe_arb_lost0      (1'b0),                  .fe_arb_lost1      (1'b0),
     .fe_tx_valid0      (sm_fe_tx_valid0),       .fe_tx_valid1      (sm_fe_tx_valid1),
     .fe_tx_data0       (sm_fe_tx_data0),        .fe_tx_data1       (sm_fe_tx_data1),
     .fe_tx_cnt_m10     (sm_fe_tx_cnt_m10),      .fe_tx_cnt_m11     (sm_fe_tx_cnt_m11),
@@ -485,17 +486,29 @@ module tb_diff_fuzz (
   assign dbg_jmp_base0 = cfg_jmp_base_q[0];
   assign dbg_jmp_base1 = cfg_jmp_base_q[1];
 
-  assign dbg_tx0_mem   = {u_tx_fifo0.mem[3], u_tx_fifo0.mem[2], u_tx_fifo0.mem[1], u_tx_fifo0.mem[0]};
+  assign dbg_tx0_mem   = {u_tx_fifo0.mem[15], u_tx_fifo0.mem[14], u_tx_fifo0.mem[13], u_tx_fifo0.mem[12],
+                          u_tx_fifo0.mem[11], u_tx_fifo0.mem[10], u_tx_fifo0.mem[9],  u_tx_fifo0.mem[8],
+                          u_tx_fifo0.mem[7],  u_tx_fifo0.mem[6],  u_tx_fifo0.mem[5],  u_tx_fifo0.mem[4],
+                          u_tx_fifo0.mem[3],  u_tx_fifo0.mem[2],  u_tx_fifo0.mem[1],  u_tx_fifo0.mem[0]};
   assign dbg_tx0_rptr  = u_tx_fifo0.rd_ptr;
   assign dbg_tx0_cnt   = u_tx_fifo0.count;
-  assign dbg_rx0_mem   = {u_rx_fifo0.mem[3], u_rx_fifo0.mem[2], u_rx_fifo0.mem[1], u_rx_fifo0.mem[0]};
+  assign dbg_rx0_mem   = {u_rx_fifo0.mem[15], u_rx_fifo0.mem[14], u_rx_fifo0.mem[13], u_rx_fifo0.mem[12],
+                          u_rx_fifo0.mem[11], u_rx_fifo0.mem[10], u_rx_fifo0.mem[9],  u_rx_fifo0.mem[8],
+                          u_rx_fifo0.mem[7],  u_rx_fifo0.mem[6],  u_rx_fifo0.mem[5],  u_rx_fifo0.mem[4],
+                          u_rx_fifo0.mem[3],  u_rx_fifo0.mem[2],  u_rx_fifo0.mem[1],  u_rx_fifo0.mem[0]};
   assign dbg_rx0_rptr  = u_rx_fifo0.rd_ptr;
   assign dbg_rx0_cnt   = u_rx_fifo0.count;
 
-  assign dbg_tx1_mem   = {u_tx_fifo1.mem[3], u_tx_fifo1.mem[2], u_tx_fifo1.mem[1], u_tx_fifo1.mem[0]};
+  assign dbg_tx1_mem   = {u_tx_fifo1.mem[15], u_tx_fifo1.mem[14], u_tx_fifo1.mem[13], u_tx_fifo1.mem[12],
+                          u_tx_fifo1.mem[11], u_tx_fifo1.mem[10], u_tx_fifo1.mem[9],  u_tx_fifo1.mem[8],
+                          u_tx_fifo1.mem[7],  u_tx_fifo1.mem[6],  u_tx_fifo1.mem[5],  u_tx_fifo1.mem[4],
+                          u_tx_fifo1.mem[3],  u_tx_fifo1.mem[2],  u_tx_fifo1.mem[1],  u_tx_fifo1.mem[0]};
   assign dbg_tx1_rptr  = u_tx_fifo1.rd_ptr;
   assign dbg_tx1_cnt   = u_tx_fifo1.count;
-  assign dbg_rx1_mem   = {u_rx_fifo1.mem[3], u_rx_fifo1.mem[2], u_rx_fifo1.mem[1], u_rx_fifo1.mem[0]};
+  assign dbg_rx1_mem   = {u_rx_fifo1.mem[15], u_rx_fifo1.mem[14], u_rx_fifo1.mem[13], u_rx_fifo1.mem[12],
+                          u_rx_fifo1.mem[11], u_rx_fifo1.mem[10], u_rx_fifo1.mem[9],  u_rx_fifo1.mem[8],
+                          u_rx_fifo1.mem[7],  u_rx_fifo1.mem[6],  u_rx_fifo1.mem[5],  u_rx_fifo1.mem[4],
+                          u_rx_fifo1.mem[3],  u_rx_fifo1.mem[2],  u_rx_fifo1.mem[1],  u_rx_fifo1.mem[0]};
   assign dbg_rx1_rptr  = u_rx_fifo1.rd_ptr;
   assign dbg_rx1_cnt   = u_rx_fifo1.count;
 
