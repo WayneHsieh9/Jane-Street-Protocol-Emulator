@@ -69,6 +69,7 @@ CSR_EDGE_CAP_CTRL = 0x0A
 CSR_EDGE_CAP_PIN = 0x0B
 CSR_EDGE_CAP_DATA = 0x0C
 CSR_EDGE_CAP_STAT = 0x0D
+CSR_GLB_CRC_CFG = 0x13
 
 # GLB_SLOT_WHEEL presets: bit [7] = auto_skip, bits [3:0] = slot 0..3 owner (0=SM0, 1=SM1)
 SLOT_WHEEL_50_50 = 0x8A  # reset default: auto_skip=1, [SM0, SM1, SM0, SM1]

@@ -261,8 +261,12 @@ module tt_um_wayne_protocol_emulator (
   logic [7:0]             sm_crc_wdata   [NUM_SM];
   logic [2:0]             sm_crc_cnt_m1  [NUM_SM];
   logic                   sm_crc_rst     [NUM_SM];
-  logic                   sm_crc_sel_we, sm_crc_sel_hi, crc_hi_sel_q;
-  logic [31:0]            crc_result, crc_raw;
+  logic                   sm_crc_sel_we, sm_crc_sel_hi;
+  logic [1:0]             crc_hi_sel_q;
+  logic [1:0]             glb_crc_cfg_q; // [0] crc_dual_mode, [1] host_crc_bank
+  logic                   barrel_active_sm;
+  logic [31:0]            crc0_reg_rdata, crc1_reg_rdata;
+  logic [31:0]            crc0_result, crc0_raw, crc1_result, crc1_raw;
 
   logic [15:0]            sm_pin_out_val [NUM_SM];
   logic [15:0]            sm_pin_out_we  [NUM_SM];
@@ -286,7 +290,8 @@ module tt_um_wayne_protocol_emulator (
       glb_slot_wheel_q <= 8'h8A; // auto_skip=1, wheel=[SM0, SM1, SM0, SM1]
       edge_cap_ctrl_q  <= 5'h00;
       edge_cap_pin_q   <= 4'h0;
-      crc_hi_sel_q     <= 1'b0;
+      glb_crc_cfg_q    <= 2'b00;
+      crc_hi_sel_q     <= 2'b00;
       for (si = 0; si < NUM_SM; si = si + 1) begin
         cfg_clkdiv_q[si]       <= 16'd0;
         cfg_clkdiv_frac_q[si]  <= 8'd0;
@@ -333,11 +338,26 @@ module tt_um_wayne_protocol_emulator (
         glb_ctrl_q[1:0] <= host_ctrl_flags[1:0];
       end
 
-      // CRC upper/lower 16-bit window selector (CTRL_CRC_SEL_LO/HI)
-      if (soft_rst_pulse || sm_crc_rst[0] || sm_crc_rst[1]) begin
-        crc_hi_sel_q <= 1'b0;
-      end else if (sm_crc_sel_we) begin
-        crc_hi_sel_q <= sm_crc_sel_hi;
+      // CRC upper/lower 16-bit window selector (per-SM in dual mode; shared [0] in legacy mode)
+      if (soft_rst_pulse) begin
+        crc_hi_sel_q <= 2'b00;
+      end else if (!glb_crc_cfg_q[0]) begin
+        if (sm_crc_rst[0] || sm_crc_rst[1]) begin
+          crc_hi_sel_q[0] <= 1'b0;
+        end else if (sm_crc_sel_we) begin
+          crc_hi_sel_q[0] <= sm_crc_sel_hi;
+        end
+      end else begin
+        if (sm_crc_rst[0]) begin
+          crc_hi_sel_q[0] <= 1'b0;
+        end else if (sm_crc_sel_we && !barrel_active_sm) begin
+          crc_hi_sel_q[0] <= sm_crc_sel_hi;
+        end
+        if (sm_crc_rst[1]) begin
+          crc_hi_sel_q[1] <= 1'b0;
+        end else if (sm_crc_sel_we && barrel_active_sm) begin
+          crc_hi_sel_q[1] <= sm_crc_sel_hi;
+        end
       end
 
       // SM SET JMP_BASE_LO writeback
@@ -356,6 +376,7 @@ module tt_um_wayne_protocol_emulator (
           8'h09: glb_slot_wheel_q <= host_csr_wdata;
           8'h0A: edge_cap_ctrl_q  <= host_csr_wdata[4:0];
           8'h0B: edge_cap_pin_q   <= host_csr_wdata[3:0];
+          8'h13: glb_crc_cfg_q    <= host_csr_wdata[1:0];
           8'h30: cfg_clkdiv_frac_q[0] <= host_csr_wdata;
           8'h50: cfg_clkdiv_frac_q[1] <= host_csr_wdata;
           default: begin
@@ -458,6 +479,7 @@ module tt_um_wayne_protocol_emulator (
       8'h10: host_csr_rdata = {3'd0, tx_count[1]};
       8'h11: host_csr_rdata = {3'd0, rx_count[1]};
       8'h12: host_csr_rdata = {6'd0, fe_arb_lost[1], fe_arb_lost[0]};
+      8'h13: host_csr_rdata = {4'h0, crc_hi_sel_q[1], crc_hi_sel_q[0], glb_crc_cfg_q};
       8'h30: host_csr_rdata = cfg_clkdiv_frac_q[0];
       8'h50: host_csr_rdata = cfg_clkdiv_frac_q[1];
       default: begin
@@ -491,31 +513,67 @@ module tt_um_wayne_protocol_emulator (
   end
 
   // =========================================================================
-  // Shared GF(2) CRC / LFSR / PRBS Engine (host priority > SM0 > SM1)
+  // Dual GF(2) CRC / LFSR / PRBS Engines (Arch v2 P8)
+  //   CSR 0x13[0] = 0: legacy shared mode (SM0 & SM1 -> u_crc0)
+  //   CSR 0x13[0] = 1: independent dual mode (SM0 -> u_crc0, SM1 -> u_crc1)
+  //   CSR 0x13[1]    : host SPI CRC register bank select (0=u_crc0, 1=u_crc1)
   // =========================================================================
-  wire       sm_crc_any_wr    = sm_crc_wr[0] | sm_crc_wr[1];
-  wire [7:0] sm_crc_wdata_mux = sm_crc_wr[0] ? sm_crc_wdata[0] : sm_crc_wdata[1];
-  wire [2:0] sm_crc_cnt_mux   = sm_crc_wr[0] ? sm_crc_cnt_m1[0] : sm_crc_cnt_m1[1];
-  wire       sm_crc_bit_valid = sm_crc_any_wr && (sm_crc_cnt_mux == 3'd0);
-  wire       sm_crc_bit       = sm_crc_wdata_mux[0];
-  wire       sm_crc_word_v    = sm_crc_any_wr && (sm_crc_cnt_mux != 3'd0);
-  wire       sm_crc_rst_any   = sm_crc_rst[0] | sm_crc_rst[1];
+  wire        crc_dual_mode     = glb_crc_cfg_q[0];
+  wire        host_crc_bank     = glb_crc_cfg_q[1];
+  wire        host_crc0_wr      = host_crc_wr && !host_crc_bank;
+  wire        host_crc1_wr      = host_crc_wr &&  host_crc_bank;
+  assign      crc_reg_rdata     = host_crc_bank ? crc1_reg_rdata : crc0_reg_rdata;
 
-  cw_crc_lfsr u_crc (
+  wire        sm_crc0_wr_eff    = crc_dual_mode ? sm_crc_wr[0] : (sm_crc_wr[0] | sm_crc_wr[1]);
+  wire [7:0]  sm_crc0_wdata_eff = (crc_dual_mode || sm_crc_wr[0]) ? sm_crc_wdata[0] : sm_crc_wdata[1];
+  wire [2:0]  sm_crc0_cnt_eff   = (crc_dual_mode || sm_crc_wr[0]) ? sm_crc_cnt_m1[0] : sm_crc_cnt_m1[1];
+  wire        sm_crc0_bit_valid = sm_crc0_wr_eff && (sm_crc0_cnt_eff == 3'd0);
+  wire        sm_crc0_bit       = sm_crc0_wdata_eff[0];
+  wire        sm_crc0_word_v    = sm_crc0_wr_eff && (sm_crc0_cnt_eff != 3'd0);
+  wire        sm_crc0_rst_eff   = crc_dual_mode ? sm_crc_rst[0] : (sm_crc_rst[0] | sm_crc_rst[1]);
+
+  wire        sm_crc1_wr_eff    = crc_dual_mode && sm_crc_wr[1];
+  wire        sm_crc1_bit_valid = sm_crc1_wr_eff && (sm_crc_cnt_m1[1] == 3'd0);
+  wire        sm_crc1_bit       = sm_crc_wdata[1][0];
+  wire        sm_crc1_word_v    = sm_crc1_wr_eff && (sm_crc_cnt_m1[1] != 3'd0);
+  wire        sm_crc1_rst_eff   = crc_dual_mode && sm_crc_rst[1];
+
+  wire [15:0] crc0_win          = crc_hi_sel_q[0] ? crc0_result[31:16] : crc0_result[15:0];
+  wire [15:0] crc1_win          = crc_hi_sel_q[1] ? crc1_result[31:16] : crc1_result[15:0];
+  wire [15:0] crc_lo_mux        = (crc_dual_mode && barrel_active_sm) ? crc1_win : crc0_win;
+
+  cw_crc_lfsr u_crc0 (
     .clk            (clk),
     .rst_n          (rst_n),
-    .reg_wr         (host_crc_wr),
+    .reg_wr         (host_crc0_wr),
     .reg_addr       (host_crc_addr),
     .reg_wdata      (host_crc_wdata),
-    .reg_rdata      (crc_reg_rdata),
-    .sm_bit_valid   (sm_crc_bit_valid),
-    .sm_bit         (sm_crc_bit),
-    .sm_word_valid  (sm_crc_word_v),
-    .sm_word_data   (sm_crc_wdata_mux),
-    .sm_word_cnt_m1 (sm_crc_cnt_mux),
-    .sm_rst         (sm_crc_rst_any),
-    .crc_result     (crc_result),
-    .crc_raw        (crc_raw)
+    .reg_rdata      (crc0_reg_rdata),
+    .sm_bit_valid   (sm_crc0_bit_valid),
+    .sm_bit         (sm_crc0_bit),
+    .sm_word_valid  (sm_crc0_word_v),
+    .sm_word_data   (sm_crc0_wdata_eff),
+    .sm_word_cnt_m1 (sm_crc0_cnt_eff),
+    .sm_rst         (sm_crc0_rst_eff),
+    .crc_result     (crc0_result),
+    .crc_raw        (crc0_raw)
+  );
+
+  cw_crc_lfsr u_crc1 (
+    .clk            (clk),
+    .rst_n          (rst_n),
+    .reg_wr         (host_crc1_wr),
+    .reg_addr       (host_crc_addr),
+    .reg_wdata      (host_crc_wdata),
+    .reg_rdata      (crc1_reg_rdata),
+    .sm_bit_valid   (sm_crc1_bit_valid),
+    .sm_bit         (sm_crc1_bit),
+    .sm_word_valid  (sm_crc1_word_v),
+    .sm_word_data   (sm_crc_wdata[1]),
+    .sm_word_cnt_m1 (sm_crc_cnt_m1[1]),
+    .sm_rst         (sm_crc1_rst_eff),
+    .crc_result     (crc1_result),
+    .crc_raw        (crc1_raw)
   );
 
   // =========================================================================
@@ -635,7 +693,6 @@ module tt_um_wayne_protocol_emulator (
   // 2x State Machines + FIFOs + Front-End Slices
   // =========================================================================
   logic [7:0] sm_fe_rx_data_arr [NUM_SM];
-  logic       barrel_active_sm;
 
   genvar g;
   generate
@@ -806,7 +863,7 @@ module tt_um_wayne_protocol_emulator (
     .fe_flush0         (sm_fe_flush[0]),        .fe_flush1         (sm_fe_flush[1]),
     .fe_eop0           (sm_fe_eop[0]),          .fe_eop1           (sm_fe_eop[1]),
     .fe_clr_err0       (sm_fe_clr_err[0]),      .fe_clr_err1       (sm_fe_clr_err[1]),
-    .crc_lo            (crc_hi_sel_q ? crc_result[31:16] : crc_result[15:0]),
+    .crc_lo            (crc_lo_mux),
     .crc_wr0           (sm_crc_wr[0]),          .crc_wr1           (sm_crc_wr[1]),
     .crc_wdata0        (sm_crc_wdata[0]),       .crc_wdata1        (sm_crc_wdata[1]),
     .crc_cnt_m10       (sm_crc_cnt_m1[0]),      .crc_cnt_m11       (sm_crc_cnt_m1[1]),
@@ -857,10 +914,10 @@ module tt_um_wayne_protocol_emulator (
   // Unused inputs / signals tie-off to prevent lint warnings
   wire _unused = &{ena, ui_in[3], host_ctrl_flags[7:5],
                    host_imem_gnt, host_imem_rvalid, sm_imem_gnt, sm_imem_rvalid,
-                   glb_slot_wheel_q[6:4], barrel_active_sm,
+                   glb_slot_wheel_q[6:4],
                    sm_stalled[0], sm_stalled[1],
                    fe_out_val[0], fe_out_val[1],
-                   crc_raw,
+                   crc0_raw, crc1_raw,
                    1'b0};
 
 endmodule
