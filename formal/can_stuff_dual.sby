@@ -1,0 +1,29 @@
+# SymbiYosys specification for P1 CAN 2.0 dual-polarity bit stuffing
+# Verifies ACTUAL src/cw_front_end.sv TX->RX loopback (stuff_both_pol=1, stuff_n=5).
+# Run:
+#   sby -f formal/can_stuff_dual.sby bmc
+#   sby -f formal/can_stuff_dual.sby cover
+
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 44
+cover: mode cover
+cover: depth 44
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal -sv cw_pkg.sv
+read -formal -sv cw_front_end.sv
+read -formal -sv can_stuff_dual_props.sv
+prep -top can_stuff_dual_formal
+
+[files]
+src/cw_pkg.sv
+src/cw_front_end.sv
+formal/can_stuff_dual_props.sv
