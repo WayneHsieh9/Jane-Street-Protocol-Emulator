@@ -1293,3 +1293,229 @@ async def test_v2_eth_10baset_auto_fcs(dut):
         f"7B preamble + SFD + 4B payload + auto 4B CRC-32 FCS=0x{exp_fcs:08X} "
         f"(wire_bytes=16, rx_fcs={[hex(x) for x in got_fcs]})!"
     )
+
+
+# ---------------------------------------------------------------------------
+# 14. v3 Arch v2 P8: Dual Simultaneous GF(2) CRC Engines (u_crc0 + u_crc1)
+# ---------------------------------------------------------------------------
+@cocotb.test()
+async def test_v3_dual_crc_simultaneous(dut):
+    """GLS-safe dual CRC test: SM0 IEEE CRC-32 & SM1 CRC-16/CCITT-FALSE concurrently."""
+    from bfms.host_spi_bfm import CSR_GLB_CRC_CFG
+    import zlib
+
+    host = await reset_and_init(dut)
+
+    # 1. Verify CSR 0x13 (GLB_CRC_CFG) reset default and R/W vs RO bits
+    assert await host.read_csr(CSR_GLB_CRC_CFG) == 0x00, "CSR 0x13 reset default must be 0x00"
+    await host.write_csr(CSR_GLB_CRC_CFG, 0xFF)
+    assert await host.read_csr(CSR_GLB_CRC_CFG) == 0x03, "CSR 0x13 bits [7:2] must be RO/0"
+    await host.write_csr(CSR_GLB_CRC_CFG, 0x02)
+    assert await host.read_csr(CSR_GLB_CRC_CFG) == 0x02
+    await host.write_csr(CSR_GLB_CRC_CFG, 0x00)
+    assert await host.read_csr(CSR_GLB_CRC_CFG) == 0x00
+
+    # 2. Configure bank 0 (u_crc0) = IEEE CRC-32 (0x04C11DB7, init/xor 0xFFFFFFFF, ref=1)
+    await host.write_csr(CSR_GLB_CRC_CFG, 0x00)  # host_crc_bank=0
+    await host.crc_write(CRC_REG_POLY, 0x04C11DB7)
+    await host.crc_write(CRC_REG_INIT, 0xFFFFFFFF)
+    await host.crc_write(CRC_REG_XOROUT, 0xFFFFFFFF)
+    await host.crc_write(CRC_REG_FAULT_MASK, 0x00000000)
+    await host.crc_write(CRC_REG_CFG, 32 | (1 << 6) | (1 << 7))
+
+    # 3. Configure bank 1 (u_crc1) = CRC-16/CCITT-FALSE (0x1021, init 0xFFFF, xor 0, ref=0)
+    await host.write_csr(CSR_GLB_CRC_CFG, 0x02)  # host_crc_bank=1
+    await host.crc_write(CRC_REG_POLY, 0x1021)
+    await host.crc_write(CRC_REG_INIT, 0xFFFF)
+    await host.crc_write(CRC_REG_XOROUT, 0x0000)
+    await host.crc_write(CRC_REG_FAULT_MASK, 0x0000)
+    await host.crc_write(CRC_REG_CFG, 16)
+
+    # Confirm independent bank register storage
+    assert await host.crc_read(CRC_REG_POLY) == 0x1021
+    await host.write_csr(CSR_GLB_CRC_CFG, 0x00)
+    assert await host.crc_read(CRC_REG_POLY) == 0x04C11DB7
+
+    # 4. Backward compatibility check in legacy shared mode (crc_dual_mode=0):
+    #    SM1 routes to u_crc0 and toggles crc_hi_sel_q[0], leaving u_crc1 untouched.
+    legacy_sm1_asm = """
+    .program dual_crc_legacy_sm1
+    .sideset 0
+    .org 64
+    .jmp_base 64
+        CTRL CRC_RST
+        PULL BLOCK
+        OUT CRC, 8
+        CTRL CRC_SEL_HI
+        IRQ 1
+    done:
+        JMP done
+    """
+    pleg = assemble(legacy_sm1_asm)
+    await host.write_imem(64, pleg.words)
+    await host.load_sm_config(1, {
+        "clkdiv": 0, "out_right": 1,
+        "wrap_bot": pleg.wrap_bot, "wrap_top": pleg.wrap_top, "jmp_base": 64,
+    })
+    await host.write_csr(CSR_GLB_CRC_CFG, 0x00)  # legacy mode, host bank 0
+    await host.ctrl(0x18)  # soft_rst + clear IRQs
+    await host.push_tx(1, [ord("1")])
+    await host.ctrl(0x02)  # run SM1 only
+
+    waited = 0
+    while ((await host.read_csr(0x03)) & 0x02) == 0 and waited < 1000:
+        await ClockCycles(dut.clk, 10)
+        waited += 10
+    assert ((await host.read_csr(0x03)) & 0x02) != 0, "Legacy SM1 completion IRQ timeout"
+    await host.ctrl(0x00)
+
+    exp_crc32_one = zlib.crc32(b"1") & 0xFFFFFFFF
+    legacy_crc0 = await host.crc_read(CRC_REG_RESULT)
+    legacy_cfg = await host.read_csr(CSR_GLB_CRC_CFG)
+    await host.write_csr(CSR_GLB_CRC_CFG, 0x02)  # host bank 1
+    legacy_crc1 = await host.crc_read(CRC_REG_RESULT)
+
+    assert legacy_crc0 == exp_crc32_one, (
+        f"Legacy mode SM1 did not feed u_crc0: 0x{legacy_crc0:08X} != 0x{exp_crc32_one:08X}"
+    )
+    assert (legacy_cfg & 0x0C) == 0x04, (
+        f"Legacy mode SM1 should set crc_hi_sel_q[0]=1, [1]=0; got CSR 0x13=0x{legacy_cfg:02X}"
+    )
+    assert legacy_crc1 == 0xFFFF, (
+        f"Legacy mode contaminated u_crc1: 0x{legacy_crc1:04X} != 0xFFFF"
+    )
+
+    # 5. Independent dual-CRC mode (crc_dual_mode=1): run SM0 & SM1 simultaneously!
+    msg = list(b"123456789")
+    sm0_asm = """
+    .program dual_crc_sm0_crc32
+    .sideset 0
+        CTRL CRC_RST
+        SET Y, 8
+    loop0:
+        PULL BLOCK
+        OUT CRC, 8
+        JMP Y-- loop0
+        CTRL CRC_SEL_LO
+        MOV X, CRC_LO
+        MOV ISR, X
+        PUSH BLOCK
+        MOV OSR, X
+        OUT NULL, 8
+        MOV ISR, OSR
+        PUSH BLOCK
+        CTRL CRC_SEL_HI
+        MOV X, CRC_LO
+        MOV ISR, X
+        PUSH BLOCK
+        MOV OSR, X
+        OUT NULL, 8
+        MOV ISR, OSR
+        PUSH BLOCK
+        IRQ 0
+    done0:
+        JMP done0
+    """
+    sm1_asm = """
+    .program dual_crc_sm1_crc16
+    .sideset 0
+    .org 64
+    .jmp_base 64
+        CTRL CRC_RST
+        SET Y, 8
+    loop1:
+        PULL BLOCK
+        OUT CRC, 8
+        JMP Y-- loop1
+        CTRL CRC_SEL_LO
+        MOV X, CRC_LO
+        MOV ISR, X
+        PUSH BLOCK
+        MOV OSR, X
+        OUT X, 8
+        MOV ISR, X
+        PUSH BLOCK
+        IRQ 1
+    done1:
+        JMP done1
+    """
+    p0 = assemble(sm0_asm)
+    p1 = assemble(sm1_asm)
+    await host.write_imem(0, p0.words)
+    await host.write_imem(64, p1.words)
+
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "out_right": 1,  # IEEE CRC-32 ref_in=1 -> LSB-first
+        "wrap_bot": p0.wrap_bot, "wrap_top": p0.wrap_top, "jmp_base": 0,
+    })
+    await host.load_sm_config(1, {
+        "clkdiv": 0, "out_right": 0,  # CRC-16/CCITT-FALSE ref_in=0 -> MSB-first
+        "wrap_bot": p1.wrap_bot, "wrap_top": p1.wrap_top, "jmp_base": 64,
+    })
+
+    # Enable dual mode (CSR 0x13 = 0x01) and reset both contexts
+    await host.write_csr(CSR_GLB_CRC_CFG, 0x01)
+    await host.ctrl(0x18)  # soft_rst + clear IRQs
+
+    # Preload initial 4 bytes into both TX FIFOs and launch SM0 & SM1 simultaneously
+    await host.push_tx(0, msg[:4])
+    await host.push_tx(1, msg[:4])
+    idx0 = 4
+    idx1 = 4
+    await host.ctrl(0x03)  # run SM0 and SM1 simultaneously!
+
+    sm0_rx: list[int] = []
+    sm1_rx: list[int] = []
+    waited = 0
+    while (len(sm0_rx) < 4 or len(sm1_rx) < 2) and waited < 6000:
+        if idx0 < len(msg):
+            _, tx0 = await host.read_fifo_levels(0)
+            if tx0 < 4:
+                n = min(4 - tx0, len(msg) - idx0)
+                await host.push_tx(0, msg[idx0:idx0 + n])
+                idx0 += n
+        if idx1 < len(msg):
+            _, tx1 = await host.read_fifo_levels(1)
+            if tx1 < 4:
+                n = min(4 - tx1, len(msg) - idx1)
+                await host.push_tx(1, msg[idx1:idx1 + n])
+                idx1 += n
+        if len(sm0_rx) < 4:
+            rx0, _ = await host.read_fifo_levels(0)
+            if rx0 > 0:
+                sm0_rx.extend(await host.pull_rx(0, rx0))
+        if len(sm1_rx) < 2:
+            rx1, _ = await host.read_fifo_levels(1)
+            if rx1 > 0:
+                sm1_rx.extend(await host.pull_rx(1, rx1))
+        await ClockCycles(dut.clk, 10)
+        waited += 10
+
+    assert len(sm0_rx) == 4, f"SM0 CRC-32 push timeout: got {sm0_rx}"
+    assert len(sm1_rx) == 2, f"SM1 CRC-16 push timeout: got {sm1_rx}"
+
+    # Verify independent window selector bits in CSR 0x13: SM0=HI([2]=1), SM1=LO([3]=0)
+    dual_cfg = await host.read_csr(CSR_GLB_CRC_CFG)
+    assert (dual_cfg & 0x0D) == 0x05, (
+        f"Expected dual_mode=1, hi_sel0=1, hi_sel1=0; got CSR 0x13=0x{dual_cfg:02X}"
+    )
+
+    # Read both engines via host bank select
+    await host.write_csr(CSR_GLB_CRC_CFG, 0x01)  # bank 0
+    host_crc0 = await host.crc_read(CRC_REG_RESULT)
+    await host.write_csr(CSR_GLB_CRC_CFG, 0x03)  # bank 1
+    host_crc1 = await host.crc_read(CRC_REG_RESULT)
+
+    sm0_val = sm0_rx[0] | (sm0_rx[1] << 8) | (sm0_rx[2] << 16) | (sm0_rx[3] << 24)
+    sm1_val = sm1_rx[0] | (sm1_rx[1] << 8)
+
+    assert sm0_val == 0xCBF43926, f"SM0 IEEE CRC-32 mismatch: 0x{sm0_val:08X} != 0xCBF43926"
+    assert host_crc0 == 0xCBF43926, f"Host bank 0 CRC-32 mismatch: 0x{host_crc0:08X} != 0xCBF43926"
+    assert sm1_val == 0x29B1, f"SM1 CRC-16/CCITT-FALSE mismatch: 0x{sm1_val:04X} != 0x29B1"
+    assert host_crc1 == 0x29B1, f"Host bank 1 CRC-16 mismatch: 0x{host_crc1:04X} != 0x29B1"
+
+    dut._log.info(
+        f"PASS: v3 Dual CRC-32 simultaneous (CSR 0x13=0x{dual_cfg:02X}): "
+        f"SM0 IEEE CRC-32=0x{sm0_val:08X}, SM1 CRC-16/CCITT-FALSE=0x{sm1_val:04X}, "
+        f"legacy shared mode=0x{legacy_crc0:08X} (u_crc1 untouched=0x{legacy_crc1:04X})!"
+    )
