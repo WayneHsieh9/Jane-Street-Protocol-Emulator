@@ -1,0 +1,32 @@
+# SymbiYosys specification for ChronoWire Edge Capture FIFO (src/cw_edge_cap.sv)
+# Arch v2 P7: Zero-SM-overhead 8x8b delta-timestamp capture FIFO.
+# Run:
+#   sby -f formal/edge_cap.sby
+#   sby -f formal/edge_cap.sby prove
+#   sby -f formal/edge_cap.sby cover
+
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+cover: mode cover
+cover: depth 133
+
+[engines]
+prove: abc pdr
+cover: smtbmc bitwuzla
+
+[script]
+read -formal -sv cw_pkg.sv
+read -formal -sv cw_fifo.sv
+read -formal -sv cw_edge_cap.sv
+read -formal -sv edge_cap_props.sv
+prep -top cw_edge_cap_formal
+
+[files]
+src/cw_pkg.sv
+src/cw_fifo.sv
+src/cw_edge_cap.sv
+formal/edge_cap_props.sv

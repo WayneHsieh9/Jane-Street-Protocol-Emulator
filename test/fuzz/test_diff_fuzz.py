@@ -5,8 +5,9 @@ via tb_diff_fuzz.sv and compares architectural state every single clock cycle
 against the Python golden ISS (sim/iss.py).
 
 Environment variables (reproducible):
+  CW_FUZZ_PROGS        Number of random programs to fuzz (default: 250;
+                       legacy alias: DIFF_FUZZ_NUM_SEEDS)
   DIFF_FUZZ_SEED       Master RNG seed (default: 1337)
-  DIFF_FUZZ_NUM_SEEDS  Number of random programs to fuzz (default: 100)
   DIFF_FUZZ_STEPS      Clock cycles per random program (default: 40)
 """
 
@@ -534,7 +535,11 @@ ALL_FIELDS = (
 async def test_diff_fuzz_random(dut):
     """Run constrained-random cycle-by-cycle differential fuzzing (RTL vs ISS)."""
     seed = int(os.environ.get("DIFF_FUZZ_SEED", "1337"))
-    num_seeds = int(os.environ.get("DIFF_FUZZ_NUM_SEEDS", "100"))
+    num_seeds = int(
+        os.environ.get("CW_FUZZ_PROGS")
+        or os.environ.get("DIFF_FUZZ_NUM_SEEDS")
+        or "250"
+    )
     steps = int(os.environ.get("DIFF_FUZZ_STEPS", "40"))
 
     clock = Clock(dut.clk, 10, unit="ns")
