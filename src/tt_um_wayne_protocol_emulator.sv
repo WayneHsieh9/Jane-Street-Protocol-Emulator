@@ -96,7 +96,7 @@ module tt_um_wayne_protocol_emulator (
   logic                   edge_cap_ovf_w1c;
   logic                   edge_cap_pop;
   logic [7:0]             edge_cap_rdata;
-  logic [3:0]             edge_cap_count;
+  logic [5:0]             edge_cap_count;
   logic                   edge_cap_empty;
   logic                   edge_cap_ovf;
   logic [1:0]             fe_rx_dp_bus;
@@ -220,13 +220,13 @@ module tt_um_wayne_protocol_emulator (
   logic [7:0]             tx_rdata       [NUM_SM];
   logic                   tx_empty       [NUM_SM];
   logic                   tx_full        [NUM_SM];
-  logic [2:0]             tx_count       [NUM_SM];
+  logic [4:0]             tx_count       [NUM_SM];
   logic                   sm_tx_pop      [NUM_SM];
 
   logic [7:0]             rx_rdata       [NUM_SM];
   logic                   rx_empty       [NUM_SM];
   logic                   rx_full        [NUM_SM];
-  logic [2:0]             rx_count       [NUM_SM];
+  logic [4:0]             rx_count       [NUM_SM];
   logic                   sm_rx_push     [NUM_SM];
   logic [7:0]             sm_rx_wdata    [NUM_SM];
 
@@ -241,6 +241,7 @@ module tt_um_wayne_protocol_emulator (
   logic                   fe_stuff_err   [NUM_SM];
   logic                   fe_dpll_lock   [NUM_SM];
   logic                   fe_dpll_unlock [NUM_SM];
+  logic                   fe_arb_lost    [NUM_SM];
   logic                   fe_tx_ready    [NUM_SM];
   logic                   fe_out_val     [NUM_SM];
   logic                   fe_out_dp      [NUM_SM];
@@ -443,13 +444,20 @@ module tt_um_wayne_protocol_emulator (
       8'h04: host_csr_rdata = glb_loop_map_q;
       8'h05: host_csr_rdata = sm_pc_out[0];
       8'h06: host_csr_rdata = sm_pc_out[1];
-      8'h07: host_csr_rdata = {1'b0, rx_count[0], 1'b0, tx_count[0]};
-      8'h08: host_csr_rdata = {1'b0, rx_count[1], 1'b0, tx_count[1]};
+      8'h07: host_csr_rdata = {rx_count[0][4] ? 4'hF : rx_count[0][3:0],
+                               tx_count[0][4] ? 4'hF : tx_count[0][3:0]};
+      8'h08: host_csr_rdata = {rx_count[1][4] ? 4'hF : rx_count[1][3:0],
+                               tx_count[1][4] ? 4'hF : tx_count[1][3:0]};
       8'h09: host_csr_rdata = glb_slot_wheel_q;
       8'h0A: host_csr_rdata = {1'b0, edge_cap_ovf, 1'b0, edge_cap_ctrl_q};
       8'h0B: host_csr_rdata = {4'h0, edge_cap_pin_q};
       8'h0C: host_csr_rdata = edge_cap_rdata;
-      8'h0D: host_csr_rdata = {edge_cap_empty, edge_cap_ovf, 2'b00, edge_cap_count};
+      8'h0D: host_csr_rdata = {edge_cap_empty, edge_cap_ovf, edge_cap_count};
+      8'h0E: host_csr_rdata = {3'd0, tx_count[0]};
+      8'h0F: host_csr_rdata = {3'd0, rx_count[0]};
+      8'h10: host_csr_rdata = {3'd0, tx_count[1]};
+      8'h11: host_csr_rdata = {3'd0, rx_count[1]};
+      8'h12: host_csr_rdata = {6'd0, fe_arb_lost[1], fe_arb_lost[0]};
       8'h30: host_csr_rdata = cfg_clkdiv_frac_q[0];
       8'h50: host_csr_rdata = cfg_clkdiv_frac_q[1];
       default: begin
@@ -715,7 +723,8 @@ module tt_um_wayne_protocol_emulator (
         .edge_det       (fe_edge_det[g]),
         .stuff_err      (fe_stuff_err[g]),
         .dpll_lock      (fe_dpll_lock[g]),
-        .dpll_unlock    (fe_dpll_unlock[g])
+        .dpll_unlock    (fe_dpll_unlock[g]),
+        .arb_lost       (fe_arb_lost[g])
       );
 
       assign fe_events[g] = {
@@ -788,6 +797,7 @@ module tt_um_wayne_protocol_emulator (
     .fe_rx_data0       (sm_fe_rx_data_arr[0]),  .fe_rx_data1       (sm_fe_rx_data_arr[1]),
     .fe_rx_bit0        (fe_rx_bit[0]),          .fe_rx_bit1        (fe_rx_bit[1]),
     .fe_dpll_unlock0   (fe_dpll_unlock[0]),     .fe_dpll_unlock1   (fe_dpll_unlock[1]),
+    .fe_arb_lost0      (fe_arb_lost[0]),        .fe_arb_lost1      (fe_arb_lost[1]),
     .fe_tx_valid0      (sm_fe_tx_valid[0]),     .fe_tx_valid1      (sm_fe_tx_valid[1]),
     .fe_tx_data0       (sm_fe_tx_data[0]),      .fe_tx_data1       (sm_fe_tx_data[1]),
     .fe_tx_cnt_m10     (sm_fe_tx_cnt_m1[0]),    .fe_tx_cnt_m11     (sm_fe_tx_cnt_m1[1]),
@@ -813,7 +823,10 @@ module tt_um_wayne_protocol_emulator (
   // =========================================================================
   // Hardware Edge-Timestamp Capture FIFO (Arch v2 P7, CSRs 0x0A..0x0D)
   // =========================================================================
-  cw_edge_cap u_edge_cap (
+  cw_edge_cap #(
+    .DEPTH (32),
+    .CNT_W (6)
+  ) u_edge_cap (
     .clk         (clk),
     .rst_n       (rst_n),
     .en          (edge_cap_ctrl_q[0]),

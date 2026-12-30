@@ -54,7 +54,8 @@ module cw_front_end (
   output logic       edge_det,        // 1-cycle pulse: physical wire edge detected
   output logic       stuff_err,       // Sticky: missing stuff bit
   output logic       dpll_lock,       // Micro-DPLL locked indicator
-  output logic       dpll_unlock      // Sticky: DPLL phase slip / unlock event
+  output logic       dpll_unlock,     // Sticky: DPLL phase slip / unlock event
+  output logic       arb_lost         // Sticky: CAN/I2C arbitration loss (tx=1, rx=0)
 );
   // =========================================================================
   // Shared bit-period timing helpers (Q12.4: 1 clk cycle = 16'h0010)
@@ -500,6 +501,7 @@ module cw_front_end (
   logic [2:0]  rx_bit_cnt;
   logic [6:0]  rx_byte_shift_q;
   logic [1:0]  rx_good_cnt;
+  logic [3:0]  rx_idle_bits_q;
 
   // Combinational DPLL phase-error calculation for RAW/NRZI and Manchester
   logic signed [17:0] dpll_err_late;
@@ -589,6 +591,7 @@ module cw_front_end (
       rx_bit_cnt      <= 3'd0;
       rx_byte_shift_q <= 7'd0;
       rx_good_cnt     <= 2'd0;
+      rx_idle_bits_q  <= 4'd0;
       rx_bit_valid  <= 1'b0;
       rx_bit        <= 1'b0;
       rx_byte_valid <= 1'b0;
@@ -596,6 +599,7 @@ module cw_front_end (
       stuff_err     <= 1'b0;
       dpll_lock     <= 1'b0;
       dpll_unlock   <= 1'b0;
+      arb_lost      <= 1'b0;
     end else begin
       // Input register stage (1-cycle deterministic sync)
       rx_dp_q       <= rx_dp_in;
@@ -612,6 +616,14 @@ module cw_front_end (
       if (clr_err) begin
         stuff_err   <= 1'b0;
         dpll_unlock <= 1'b0;
+      end
+      if (clr_err || !fe_rx_en || !fe_tx_en) begin
+        arb_lost <= 1'b0;
+      end else if (rx_primed && !se0_det && !se0_seen &&
+                   (codec_mode == cw_pkg::CODEC_RAW) &&
+                   rx_active && !rx_sampled && (rx_phase >= half_period_17) &&
+                   (tx_out_reg == 1'b1) && (rx_bit_raw == 1'b0)) begin
+        arb_lost <= 1'b1;
       end
 
       if (!fe_rx_en || clr_err) begin
@@ -630,6 +642,7 @@ module cw_front_end (
         rx_bit_cnt      <= 3'd0;
         rx_byte_shift_q <= 7'd0;
         rx_good_cnt     <= 2'd0;
+        rx_idle_bits_q  <= 4'd0;
         dpll_lock       <= 1'b0;
       end else if (!rx_primed) begin
         // Capture idle line level on first enabled cycle to avoid false start edge
@@ -654,6 +667,7 @@ module cw_front_end (
           rx_bit_cnt      <= 3'd0;
           rx_byte_shift_q <= 7'd0;
           rx_good_cnt     <= 2'd0;
+          rx_idle_bits_q  <= 4'd0;
           dpll_lock       <= 1'b0;
         end else if (se0_seen) begin
           // SE0 ended and returned to idle -> pulse rx_eop and re-sync NRZI ref
@@ -664,6 +678,7 @@ module cw_front_end (
           // ---------------------------------------------------------------
           // Manchester RX + Micro-DPLL (mid-bit transition lock)
           // ---------------------------------------------------------------
+          rx_idle_bits_q <= 4'd0;
           if (!rx_active) begin
             if (edge_det) begin
               // Defer committing bit 0 until 0.75T (or false-start recovery)
@@ -730,6 +745,7 @@ module cw_front_end (
           // RAW / NRZI RX + Micro-DPLL
           // ---------------------------------------------------------------
           if (!rx_active) begin
+            rx_idle_bits_q <= 4'd0;
             if (edge_det) begin
               // Preserve rx_nrzi_prev (the pre-edge line level) so the first bit decodes as 0
               rx_active   <= 1'b1;
@@ -747,6 +763,7 @@ module cw_front_end (
             end
 
             if (edge_det && dpll_en) begin
+              rx_idle_bits_q <= 4'd0;
               // Phase-lock quality tracking
               if ((rx_phase <= qtr_period_17) || (rx_phase >= three_qtr_17)) begin
                 if (rx_good_cnt != 2'd3) begin
@@ -777,13 +794,35 @@ module cw_front_end (
                 rx_phase <= rx_phase_nudged_nrzi[16:0];
               end
             end else begin
-              // Free-running phase increment + wrap
+              // Free-running phase increment + wrap + H3 auto-idle recovery
               if (!dpll_en) begin
                 dpll_lock <= 1'b0;
               end
-              if (rx_phase_inc >= bit_period_17) begin
-                rx_phase   <= rx_phase_inc - bit_period_17;
-                rx_sampled <= 1'b0;
+              if (edge_det) begin
+                rx_idle_bits_q <= 4'd0;
+                if (rx_phase_inc >= bit_period_17) begin
+                  rx_phase   <= rx_phase_inc - bit_period_17;
+                  rx_sampled <= 1'b0;
+                end else begin
+                  rx_phase <= rx_phase_inc;
+                end
+              end else if (rx_phase_inc >= bit_period_17) begin
+                if (rx_idle_bits_q >= 4'd11) begin
+                  rx_idle_bits_q  <= 4'd0;
+                  rx_active       <= 1'b0;
+                  rx_sampled      <= 1'b0;
+                  rx_phase        <= 17'd0;
+                  rx_stuff_cnt    <= 3'd0;
+                  rx_stuff_last_q <= 1'b0;
+                  rx_bit_cnt      <= 3'd0;
+                  rx_byte_shift_q <= 7'd0;
+                  rx_good_cnt     <= 2'd0;
+                  dpll_lock       <= 1'b0;
+                end else begin
+                  rx_idle_bits_q <= rx_idle_bits_q + 4'd1;
+                  rx_phase       <= rx_phase_inc - bit_period_17;
+                  rx_sampled     <= 1'b0;
+                end
               end else begin
                 rx_phase <= rx_phase_inc;
               end

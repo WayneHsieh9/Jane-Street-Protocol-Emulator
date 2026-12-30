@@ -1,5 +1,5 @@
 // ChronoWire Hardware Edge-Timestamp Capture FIFO (Arch v2 P7)
-// Zero-SM-overhead logic-analyzer mode with an 8x8b delta FIFO.
+// Zero-SM-overhead logic-analyzer mode with a parameterized delta FIFO (default 32x8b).
 //
 // Entry format: {level, delta[6:0]}
 //   - delta[6:0] = 0..126 : clock cycles elapsed since last captured event.
@@ -21,7 +21,10 @@
 // SPDX-License-Identifier: Apache-2.0
 `default_nettype none
 
-module cw_edge_cap (
+module cw_edge_cap #(
+  parameter int DEPTH = 32,
+  parameter int CNT_W = 6
+) (
   input  logic        clk,
   input  logic        rst_n,
 
@@ -44,14 +47,12 @@ module cw_edge_cap (
   output logic [7:0]  rd_data,     // FWFT {level, delta[6:0]}; 8'h00 when empty
 
   // Status (CSR 0x0D EDGE_CAP_STAT & CTRL[6])
-  output logic [3:0]  count,       // 0..8
-  output logic        empty,
-  output logic        ovf
+  output logic [CNT_W-1:0] count,  // 0..DEPTH
+  output logic             empty,
+  output logic             ovf
 );
 
-  localparam int EC_DEPTH = 8;
   localparam int EC_DATA_W = 8;
-  localparam int EC_CNT_W  = 4;
 
   // Input selection
   logic raw_pin_sel;
@@ -152,9 +153,9 @@ module cw_edge_cap (
   end
 
   cw_fifo #(
-    .DEPTH  (EC_DEPTH),
+    .DEPTH  (DEPTH),
     .DATA_W (EC_DATA_W),
-    .CNT_W  (EC_CNT_W)
+    .CNT_W  (CNT_W)
   ) u_fifo (
     .clk     (clk),
     .rst_n   (rst_n),

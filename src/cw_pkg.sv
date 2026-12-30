@@ -9,9 +9,9 @@ package cw_pkg;
   localparam int IMEM_ADDR_W  = 8;
   localparam int INSTR_W      = 16;
   localparam int NUM_SM       = 2;
-  localparam int FIFO_DEPTH   = 4;
+  localparam int FIFO_DEPTH   = 16;
   localparam int FIFO_DATA_W  = 8;
-  localparam int FIFO_CNT_W   = 3; // 0..4
+  localparam int FIFO_CNT_W   = 5; // 0..16
 
   // 16-bit Instruction opcodes [15:13]
   localparam logic [2:0] OP_JMP       = 3'b000;

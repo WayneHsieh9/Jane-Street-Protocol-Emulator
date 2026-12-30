@@ -63,6 +63,7 @@ module cw_sm_exec #(
   input  logic [7:0]             fe_rx_data,
   input  logic                   fe_rx_bit,
   input  logic                   fe_dpll_unlock,
+  input  logic                   fe_arb_lost,
   output logic [7:0]             fe_ev_consume,
   output logic                   fe_tx_valid,
   output logic [7:0]             fe_tx_data,
@@ -310,6 +311,7 @@ module cw_sm_exec #(
       4'd7:    status_bit = fe_rx_bit;
       4'd8:    status_bit = fe_dpll_unlock;
       4'd9:    status_bit = fe_events[cw_pkg::FE_EV_RX_BIT];
+      4'd10:   status_bit = fe_arb_lost;
       default: status_bit = 1'b0;
     endcase
     status_word = status_bit ? 16'hFFFF : 16'h0000;
