@@ -20,8 +20,8 @@ SIM_BUILD = $(CURDIR)/sim_build
 # Forward optional reproducibility controls
 export PYTHONPATH := $(REPO_ROOT):$(PYTHONPATH)
 export DIFF_FUZZ_SEED ?= 1337
-export CW_FUZZ_PROGS ?= $(if $(DIFF_FUZZ_NUM_SEEDS),$(DIFF_FUZZ_NUM_SEEDS),250)
-export DIFF_FUZZ_NUM_SEEDS ?= $(CW_FUZZ_PROGS)
+export CW_FUZZ_PROGS := $(if $(CW_FUZZ_PROGS),$(CW_FUZZ_PROGS),$(if $(DIFF_FUZZ_NUM_SEEDS),$(DIFF_FUZZ_NUM_SEEDS),250))
+export DIFF_FUZZ_NUM_SEEDS := $(CW_FUZZ_PROGS)
 export DIFF_FUZZ_STEPS ?= 85
 
 include $(shell cocotb-config --makefiles)/Makefile.sim

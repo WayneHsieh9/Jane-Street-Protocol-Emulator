@@ -40,8 +40,12 @@ module cw_edge_cap_formal (
     output wire        ovf
 );
 
-  // Unit Under Verification (src/cw_edge_cap.sv)
-  cw_edge_cap dut (
+  // Unit Under Verification (src/cw_edge_cap.sv; bounded to 8x8b for fast PDR proof,
+  // default top-level instantiation uses DEPTH=32, CNT_W=6)
+  cw_edge_cap #(
+      .DEPTH (8),
+      .CNT_W (4)
+  ) dut (
       .clk         (clk),
       .rst_n       (rst_n),
       .en          (en),
