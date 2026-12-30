@@ -1971,7 +1971,7 @@ async def test_v2_crc_byte_lsb_msb_and_subbyte(dut):
 
 @cocotb.test()
 async def test_v2_edge_capture_fifo(dut):
-    """v2 (P7): Hardware 8x8b edge-timestamp capture FIFO (CSRs 0x0A..0x0D)."""
+    """v2 (P7): Hardware 32x8b edge-timestamp capture FIFO (CSRs 0x0A..0x0D)."""
     host = await reset_and_init(dut)
 
     CSR_EC_CTRL = 0x0A
@@ -2016,7 +2016,7 @@ async def test_v2_edge_capture_fifo(dut):
     await host.write_csr(CSR_EC_CTRL, 0x00)  # disable (preserves captured entries)
 
     stat_before = await host.read_csr(CSR_EC_STAT)
-    cnt_before = stat_before & 0x0F
+    cnt_before = stat_before & 0x3F
     assert (stat_before & 0x80) == 0, "Expected non-empty FIFO after pin pulses"
     assert (stat_before & 0x40) == 0, f"Unexpected overflow: stat={hex(stat_before)}"
     assert cnt_before >= 5, f"Expected >=5 entries (4 edges + 1 heartbeat), got {cnt_before}"
@@ -2034,8 +2034,8 @@ async def test_v2_edge_capture_fifo(dut):
         entries.append(decode(val))
         stat_after = await host.read_csr(CSR_EC_STAT)
         exp_cnt = cnt_before - (i + 1)
-        assert (stat_after & 0x0F) == exp_cnt, (
-            f"Single read of 0x0C must pop exactly 1 entry: i={i}, got count={stat_after & 0x0F}, exp={exp_cnt}"
+        assert (stat_after & 0x3F) == exp_cnt, (
+            f"Single read of 0x0C must pop exactly 1 entry: i={i}, got count={stat_after & 0x3F}, exp={exp_cnt}"
         )
     assert (await host.read_csr(CSR_EC_STAT)) == 0x80, "FIFO should be empty after draining"
 
@@ -2058,7 +2058,7 @@ async def test_v2_edge_capture_fifo(dut):
         dut.uio_in.value = 0
         await ClockCycles(dut.clk, 20)
     await host.write_csr(CSR_EC_CTRL, 0x08)  # disable, keep mode=01
-    cnt_r = (await host.read_csr(CSR_EC_STAT)) & 0x0F
+    cnt_r = (await host.read_csr(CSR_EC_STAT)) & 0x3F
     rise_entries = [decode(await host.read_csr(CSR_EC_DATA)) for _ in range(cnt_r)]
     rise_edges = [(lvl, d) for (lvl, d) in rise_entries if d != 0x7F]
     assert len(rise_edges) == 3, f"Rising-only expected 3 edges, got {rise_entries}"
@@ -2077,7 +2077,7 @@ async def test_v2_edge_capture_fifo(dut):
         dut.uio_in.value = 0
         await ClockCycles(dut.clk, 20)
     await host.write_csr(CSR_EC_CTRL, 0x10)  # disable, keep mode=10
-    cnt_f = (await host.read_csr(CSR_EC_STAT)) & 0x0F
+    cnt_f = (await host.read_csr(CSR_EC_STAT)) & 0x3F
     fall_entries = [decode(await host.read_csr(CSR_EC_DATA)) for _ in range(cnt_f)]
     fall_edges = [(lvl, d) for (lvl, d) in fall_entries if d != 0x7F]
     assert len(fall_edges) == 3, f"Falling-only expected 3 edges, got {fall_entries}"
@@ -2097,38 +2097,38 @@ async def test_v2_edge_capture_fifo(dut):
     assert await host.read_csr(CSR_EC_STAT) == 0x80, "mode=11 must not capture anything"
 
     # ------------------------------------------------------------------
-    # 4. Overflow sticky flag, W1C clear via CTRL[6], and clear via CTRL[5]
+    # 4. Overflow sticky flag (>32 entries), W1C clear via CTRL[6], and clear via CTRL[5]
     # ------------------------------------------------------------------
     dut.uio_in.value = 0x00
     await ClockCycles(dut.clk, 2)
     await host.write_csr(CSR_EC_CTRL, 0x21)  # clr | en=1 | mode=00
-    for k in range(12):
+    for k in range(36):
         dut.uio_in.value = (1 << 3) if (k % 2 == 0) else 0
         await ClockCycles(dut.clk, 4)
     await host.write_csr(CSR_EC_CTRL, 0x00)  # disable
 
     stat_ovf = await host.read_csr(CSR_EC_STAT)
-    assert stat_ovf == 0x48, f"Expected full+ovf (0x48), got {hex(stat_ovf)}"
+    assert stat_ovf == 0x60, f"Expected full(32)+ovf (0x60), got {hex(stat_ovf)}"
     assert (await host.read_csr(CSR_EC_CTRL)) & 0x40, "CTRL[6] must reflect sticky ovf"
 
     # W1C ovf via CTRL[6] without clearing FIFO contents
     await host.write_csr(CSR_EC_CTRL, 0x40)
-    assert await host.read_csr(CSR_EC_STAT) == 0x08, "W1C must clear ovf while keeping 8 entries"
+    assert await host.read_csr(CSR_EC_STAT) == 0x20, "W1C must clear ovf while keeping 32 entries"
     assert ((await host.read_csr(CSR_EC_CTRL)) & 0x40) == 0, "CTRL[6] must read 0 after W1C"
 
     # Pop 1 entry, then verify CTRL[5] clears FIFO completely
     _ = await host.read_csr(CSR_EC_DATA)
-    assert await host.read_csr(CSR_EC_STAT) == 0x07
+    assert await host.read_csr(CSR_EC_STAT) == 0x1F
     await host.write_csr(CSR_EC_CTRL, 0x20)
     assert await host.read_csr(CSR_EC_STAT) == 0x80, "CTRL[5] must clear FIFO"
 
     # Trigger overflow again and verify CTRL[5] also clears ovf_q
     await host.write_csr(CSR_EC_CTRL, 0x21)
-    for k in range(12):
+    for k in range(36):
         dut.uio_in.value = (1 << 3) if (k % 2 == 0) else 0
         await ClockCycles(dut.clk, 4)
     await host.write_csr(CSR_EC_CTRL, 0x00)
-    assert (await host.read_csr(CSR_EC_STAT)) == 0x48
+    assert (await host.read_csr(CSR_EC_STAT)) == 0x60
     await host.write_csr(CSR_EC_CTRL, 0x20)
     assert (await host.read_csr(CSR_EC_STAT)) == 0x80, "CTRL[5] must clear ovf_q too"
 
@@ -2150,7 +2150,7 @@ async def test_v2_edge_capture_fifo(dut):
     await host.write_csr(CSR_EC_CTRL, 0x02)  # disable, keep src=1
     assert await host.read_csr(CSR_EC_CTRL) == 0x02, "EDGE_CAP_CTRL src=1 readback mismatch"
 
-    cnt_fe = (await host.read_csr(CSR_EC_STAT)) & 0x0F
+    cnt_fe = (await host.read_csr(CSR_EC_STAT)) & 0x3F
     fe_entries = [decode(await host.read_csr(CSR_EC_DATA)) for _ in range(cnt_fe)]
     assert len(fe_entries) >= 2, f"FE-mode expected >=2 entries, got {fe_entries}"
     assert fe_entries[0][0] == 1, f"FE-mode entry 0 expected lvl=1, got {fe_entries}"
@@ -2160,3 +2160,247 @@ async def test_v2_edge_capture_fifo(dut):
         f"PASS: P7 edge-capture FIFO — both/heartbeat={entries[:5]}, "
         f"rise={rise_edges}, fall={fall_edges}, ovf/W1C/clr OK, FE0={fe_entries[:2]}!"
     )
+
+
+@cocotb.test()
+async def test_v3_deep_tx_rx_and_edge_fifos(dut):
+    """v3: 16x8b TX/RX FIFOs with exact count CSRs 0x0E..0x11 and 32x8b edge-capture FIFO."""
+    host = await reset_and_init(dut)
+
+    CSR_TX0_CNT_EX = 0x0E
+    CSR_RX0_CNT_EX = 0x0F
+    CSR_TX1_CNT_EX = 0x10
+    CSR_RX1_CNT_EX = 0x11
+    CSR_EC_CTRL    = 0x0A
+    CSR_EC_PIN     = 0x0B
+    CSR_EC_DATA    = 0x0C
+    CSR_EC_STAT    = 0x0D
+
+    # Program SM0: copy TX0 -> RX0 byte-by-byte
+    prog = assemble("""
+    loop:
+        PULL BLOCK
+        MOV ISR, OSR
+        PUSH BLOCK
+        JMP loop
+    """)
+    await host.write_imem(0, prog.words)
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "wrap_bot": 0, "wrap_top": len(prog.words) - 1, "jmp_base": 0,
+    })
+    await host.ctrl(0x08)
+
+    # 1. Push 16 bytes into TX0 without stalling (SM0 halted)
+    payload = [(0x10 + i * 0x09) & 0xFF for i in range(16)]
+    await host.push_tx(0, payload)
+
+    assert await host.read_csr(CSR_TX0_CNT_EX) == 16, "CSR 0x0E must report exact count 16"
+    assert await host.read_csr(CSR_RX0_CNT_EX) == 0, "CSR 0x0F must report 0 before run"
+    assert (await host.read_csr(0x01)) & 0x04, "tx_full[0] must assert at depth 16"
+    assert (await host.read_csr(0x07)) == 0x0F, "Legacy CSR 0x07 must saturate TX0 count to 15"
+
+    # Extra push while full must be dropped without corrupting count or order
+    await host.push_tx(0, [0xEE])
+    assert await host.read_csr(CSR_TX0_CNT_EX) == 16
+
+    # 2. Verify TX1 exact count CSR 0x10 & legacy 0x08 saturation too
+    await host.push_tx(1, [0xA0 + i for i in range(16)])
+    assert await host.read_csr(CSR_TX1_CNT_EX) == 16, "CSR 0x10 must report exact count 16"
+    assert await host.read_csr(CSR_RX1_CNT_EX) == 0
+    assert (await host.read_csr(0x08)) == 0x0F, "Legacy CSR 0x08 must saturate TX1 count to 15"
+
+    # 3. Run SM0 to drain all 16 bytes from TX0 -> RX0
+    await host.ctrl(0x01)
+    await ClockCycles(dut.clk, 160)
+    await host.ctrl(0x00)
+
+    assert await host.read_csr(CSR_TX0_CNT_EX) == 0, "TX0 should be empty after draining"
+    assert await host.read_csr(CSR_RX0_CNT_EX) == 16, "RX0 should hold all 16 bytes"
+    assert (await host.read_csr(0x02)) & 0x01, "rx_full[0] must assert at depth 16"
+    assert (await host.read_csr(0x07)) == 0xF0, "Legacy CSR 0x07 must saturate RX0 count to 15"
+
+    got = await host.pull_rx(0, 16)
+    assert got == payload, f"16-byte TX0->SM0->RX0 mismatch: got={got}, exp={payload}"
+    assert await host.read_csr(CSR_RX0_CNT_EX) == 0
+
+    # 4. Capture 24 edges (>16) and then 30 edges (31-32 w/ heartbeat) into cw_edge_cap with zero overflow
+    await host.write_csr(CSR_EC_PIN, 0x04)
+    dut.uio_in.value = 0x00
+    await ClockCycles(dut.clk, 2)
+    await host.write_csr(CSR_EC_CTRL, 0x21)  # clr | en=1 | mode=00 (both)
+    for k in range(24):
+        dut.uio_in.value = (1 << 4) if (k % 2 == 0) else 0
+        await ClockCycles(dut.clk, 5)
+    await host.write_csr(CSR_EC_CTRL, 0x00)
+    stat_24 = await host.read_csr(CSR_EC_STAT)
+    cnt_24 = stat_24 & 0x3F
+    assert (stat_24 & 0x80) == 0, "Edge-cap must be non-empty"
+    assert (stat_24 & 0x40) == 0, f"Unexpected overflow at 24 edges: {hex(stat_24)}"
+    assert cnt_24 >= 24, f"Expected >=24 entries (edges + SPI-window heartbeat), got {cnt_24}"
+    entries_24 = [await host.read_csr(CSR_EC_DATA) for _ in range(cnt_24)]
+    edges_24 = [e for e in entries_24 if (e & 0x7F) != 0x7F]
+    assert len(edges_24) == 24, f"Expected 24 non-heartbeat edges, got {len(edges_24)}: {entries_24}"
+
+    # Clear, capture 31 edges (+1 heartbeat during SPI disable = exact full 32, ovf=0)
+    dut.uio_in.value = 0x00
+    await ClockCycles(dut.clk, 2)
+    await host.write_csr(CSR_EC_CTRL, 0x21)
+    for k in range(31):
+        dut.uio_in.value = (1 << 4) if (k % 2 == 0) else 0
+        await ClockCycles(dut.clk, 5)
+    await host.write_csr(CSR_EC_CTRL, 0x00)
+    stat_32 = await host.read_csr(CSR_EC_STAT)
+    cnt_32 = stat_32 & 0x3F
+    assert (stat_32 & 0x40) == 0, f"Unexpected overflow at 31 edges + heartbeat: {hex(stat_32)}"
+    assert cnt_32 >= 31, f"Expected 31..32 entries, got {cnt_32}"
+    entries = [await host.read_csr(CSR_EC_DATA) for _ in range(cnt_32)]
+    assert await host.read_csr(CSR_EC_STAT) == 0x80, f"Edge-cap must be empty after draining {cnt_32}"
+    edges_32 = [e for e in entries if (e & 0x7F) != 0x7F]
+    assert len(edges_32) == 31, f"Expected 31 non-heartbeat edges, got {len(edges_32)}"
+    assert all((e >> 7) == (1 if i % 2 == 0 else 0) for i, e in enumerate(edges_32)), (
+        f"Edge-cap level sequence mismatch: {edges_32[:8]}"
+    )
+
+    dut._log.info("PASS: v3 16x8b TX/RX FIFOs (0x0E..0x11) + 32x8b edge-capture FIFO verified!")
+
+
+@cocotb.test()
+async def test_v3_h3_auto_idle_and_arb_loss(dut):
+    """v3: H3 single-ended RAW/NRZI RX auto-idle timeout + P11 CAN/I2C arb-loss detect."""
+    host = await reset_and_init(dut)
+
+    CSR_FE_ARB_LOST = 0x12
+    BIT_CYC = 10  # 0x00A0 = 10.0 clk/bit
+
+    def rmw_ui_bit(bit: int, val: int) -> None:
+        cur = int(dut.ui_in.value) & 0xFF if dut.ui_in.value.is_resolvable else 0
+        if val:
+            dut.ui_in.value = cur | (1 << bit)
+        else:
+            dut.ui_in.value = cur & ~(1 << bit)
+
+    # ------------------------------------------------------------------
+    # 1. H3: RAW and NRZI auto-idle recovery after >11 bit times silence
+    # ------------------------------------------------------------------
+    rx_prog = assemble("""
+    loop:
+        WAIT 1 FE RX_BYTE
+        IN FE_RX, 8
+        PUSH BLOCK
+        JMP loop
+    """)
+    target_byte = 0xA6  # LSB-first: 0,1,1,0,0,1,0,1 (leading 0 triggers edge)
+
+    for codec_name, codec_mode in (("RAW", 0), ("NRZI", 1)):
+        await host.ctrl(0x00)
+        await host.write_imem(0, rx_prog.words)
+        await host.load_sm_config(0, {
+            "clkdiv": 0, "wrap_bot": 0, "wrap_top": len(rx_prog.words) - 1, "jmp_base": 0,
+            "codec_mode": codec_mode, "diff_en": 0,
+            "fe_tx_en": 0, "fe_rx_en": 1, "dpll_en": 0,
+            "fe_in_pin": 2,  # uio_in[2]
+            "fe_period_q8_4": BIT_CYC << 4,
+        })
+        dut.uio_in.value = 1 << 2  # idle high
+        await host.ctrl(0x08)
+        await ClockCycles(dut.clk, 6)
+        await host.ctrl(0x01)
+
+        if codec_mode == 0:
+            # Glitch 1 bit low, then 14 idle high bits (>11 bit timeout without edge)
+            dut.uio_in.value = 0x00
+            await ClockCycles(dut.clk, BIT_CYC)
+            dut.uio_in.value = 1 << 2
+            await ClockCycles(dut.clk, 14 * BIT_CYC)
+            # Drain any spurious byte emitted during the 14 idle bits before recovery
+            await ClockCycles(dut.clk, 10)
+            rx_lvl = await host.read_csr(0x0F)
+            if rx_lvl > 0:
+                await host.pull_rx(0, rx_lvl)
+            # Now transmit clean 0xA6 LSB-first with NO fe_rx_en toggle or CLR_ERR
+            for i in range(8):
+                b = (target_byte >> i) & 1
+                dut.uio_in.value = (1 << 2) if b else 0x00
+                await ClockCycles(dut.clk, BIT_CYC)
+            dut.uio_in.value = 1 << 2
+        else:
+            # NRZI: idle high, drop low for 14 bits (1 zero + 13 ones -> >11 bit timeout)
+            dut.uio_in.value = 0x00
+            await ClockCycles(dut.clk, 14 * BIT_CYC)
+            await ClockCycles(dut.clk, 10)
+            rx_lvl = await host.read_csr(0x0F)
+            if rx_lvl > 0:
+                await host.pull_rx(0, rx_lvl)
+            # Send NRZI-encoded 0xA6 LSB-first starting from current level 0
+            lvl = 0
+            for i in range(8):
+                b = (target_byte >> i) & 1
+                if b == 0:
+                    lvl ^= 1
+                dut.uio_in.value = (1 << 2) if lvl else 0x00
+                await ClockCycles(dut.clk, BIT_CYC)
+
+        await ClockCycles(dut.clk, 20)
+        rx_lvl = await host.read_csr(0x0F)
+        assert rx_lvl >= 1, f"H3 ({codec_name}): expected recovered byte after silence, rx_lvl={rx_lvl}"
+        all_rx = await host.pull_rx(0, rx_lvl)
+        got = all_rx[0]
+        assert got == target_byte, (
+            f"H3 ({codec_name}): expected aligned {hex(target_byte)}, got all={[hex(x) for x in all_rx]}"
+        )
+
+    # ------------------------------------------------------------------
+    # 2. P11: Arb-loss detect (CSR 0x12 & STATUS_SEL=10) + CLR_ERR clear
+    # ------------------------------------------------------------------
+    arb_prog = assemble("""
+    loop:
+        WAIT 1 GPIO 8
+        IN STATUS, 8
+        PUSH BLOCK
+        CTRL CLR_ERR
+        WAIT 0 GPIO 8
+        JMP loop
+    """)
+    await host.ctrl(0x00)
+    await host.write_imem(0, arb_prog.words)
+    await host.load_sm_config(0, {
+        "clkdiv": 0, "wrap_bot": 0, "wrap_top": len(arb_prog.words) - 1, "jmp_base": 0,
+        "codec_mode": 0, "diff_en": 0, "od_en": 1,
+        "fe_tx_en": 1, "fe_rx_en": 1, "dpll_en": 0,
+        "fe_out_pin": 0, "fe_in_pin": 0,
+        "fe_period_q8_4": BIT_CYC << 4,
+        "status_sel": 10,  # fe_arb_lost
+    })
+    rmw_ui_bit(5, 0)
+    dut.uio_in.value = 0x01  # idle recessive high
+    await host.ctrl(0x08)
+    await host.ctrl(0x01)
+    await ClockCycles(dut.clk, 10)
+
+    assert await host.read_csr(CSR_FE_ARB_LOST) == 0x00, "arb_lost must start cleared"
+
+    # External dominant node pulls line low while SM0 TX drives recessive 1
+    dut.uio_in.value = 0x00
+    await ClockCycles(dut.clk, 2 * BIT_CYC)
+    assert await host.read_csr(CSR_FE_ARB_LOST) == 0x01, "CSR 0x12[0] must latch arb_lost on tx=1, rx=0"
+
+    # Release dominant wire, trigger SM0 to sample STATUS_SEL=10 and then CLR_ERR
+    dut.uio_in.value = 0x01
+    rmw_ui_bit(5, 1)
+    await ClockCycles(dut.clk, 30)
+    rmw_ui_bit(5, 0)
+    await ClockCycles(dut.clk, 20)
+
+    assert await host.read_csr(CSR_FE_ARB_LOST) == 0x00, "CTRL CLR_ERR must clear arb_lost"
+    got_before_clr = (await host.pull_rx(0, 1))[0]
+    assert got_before_clr == 0xFF, f"STATUS_SEL=10 before CLR_ERR expected 0xFF, got {hex(got_before_clr)}"
+
+    # Trigger SM0 again to confirm STATUS_SEL=10 reads 0x00 after CLR_ERR
+    rmw_ui_bit(5, 1)
+    await ClockCycles(dut.clk, 30)
+    rmw_ui_bit(5, 0)
+    await ClockCycles(dut.clk, 20)
+    got_after_clr = (await host.pull_rx(0, 1))[0]
+    assert got_after_clr == 0x00, f"STATUS_SEL=10 after CLR_ERR expected 0x00, got {hex(got_after_clr)}"
+
+    dut._log.info("PASS: v3 H3 auto-idle recovery (RAW/NRZI) + P11 arb-loss detect & CLR_ERR verified!")
